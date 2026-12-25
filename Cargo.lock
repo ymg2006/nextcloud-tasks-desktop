@@ -3476,7 +3476,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nextcloud-tasks-desktop"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-channel",
  "chrono",
@@ -3494,6 +3494,7 @@ dependencies = [
  "tasks-sync",
  "tempfile",
  "windows-sys 0.61.2",
+ "winreg",
  "zeroize",
 ]
 

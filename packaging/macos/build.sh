@@ -30,7 +30,8 @@ if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
 fi
 plutil -lint "$app/Contents/Info.plist"
 lipo "$app/Contents/MacOS/nextcloud-tasks-desktop" -verify_arch "$(uname -m)"
-output="$root/target/installer/nextcloud-tasks-desktop-macos-${RUNNER_ARCH:-$(uname -m)}.zip"
+base="$root/target/installer/nextcloud-tasks-desktop-$version-macos-${RUNNER_ARCH:-$(uname -m)}"
+output="$base.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$output"
 mkdir "$work/verify"
 ditto -x -k "$output" "$work/verify"
@@ -41,3 +42,18 @@ if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
     codesign --verify --strict --verbose=2 "$work/verify/Nextcloud Tasks.app"
 fi
 shasum -a 256 "$output"
+
+# Install to the same application path used by previous ZIP releases. Replace the
+# bundle as a unit so obsolete resources are removed when updating.
+mkdir "$work/payload"
+ditto "$app" "$work/payload/Nextcloud Tasks.app"
+components="$work/components.plist"
+pkgbuild --analyze --root "$work/payload" "$components"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$components"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsVersionChecked true' "$components"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleOverwriteAction upgrade' "$components"
+pkgbuild --root "$work/payload" --component-plist "$components" \
+    --identifier org.nextcloudtasks.desktop --version "$version" \
+    --install-location /Applications --ownership recommended "$base.pkg"
+pkgutil --expand "$base.pkg" "$work/expanded"
+grep -Fq "version=\"$version\"" "$work/expanded/PackageInfo"

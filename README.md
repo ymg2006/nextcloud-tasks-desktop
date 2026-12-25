@@ -4,17 +4,23 @@ A desktop client for [Nextcloud Tasks](https://github.com/nextcloud/tasks). It k
 
 ![Personal list with a planned lunch, a subtask and a reminder](docs/screenshots/tasks-overview.png)
 
-## Install
+## Install or update
 
-Download a package and its SHA-256 checksum from [Releases](https://github.com/ymg2006/nextcloud-tasks-desktop/releases).
+Check the version in **Settings → General**. Download the newer package for your system and its SHA-256 checksum from [Releases](https://github.com/ymg2006/nextcloud-tasks-desktop/releases). Quit the app first, including from the Windows tray. Install the update under the same user account to keep your data and preferences.
 
 | System | Package |
 | --- | --- |
-| Windows x64 | Run the MSI installer. |
+| Windows x64 | Run the versioned MSI. It replaces the previous installation and keeps your startup and shortcut choices. |
 | Debian or Ubuntu amd64 | Install the downloaded package with `sudo apt install ./nextcloud-tasks-desktop_*_amd64.deb`. |
-| macOS | Unzip the ARM64 build for Apple silicon or the X64 build for Intel. Move Nextcloud Tasks to Applications. |
+| macOS | Run the ARM64 PKG for Apple silicon or the X64 PKG for Intel. It replaces **Nextcloud Tasks.app** in Applications. If you use the ZIP instead, replace the existing app in that folder. |
 
 The Windows installer is unsigned and the macOS app has no Apple notarization. Try a test list before using the client for important tasks.
+
+## Start at login
+
+Open **Settings → General** and turn on **Start at login** to open NextTasks when you sign in. The switch is off on a fresh install. Turn it off to remove the login entry.
+
+Windows uses the installer’s startup feature. Linux uses your desktop’s XDG autostart directory. macOS uses a LaunchAgent in your user Library. Install the app in its permanent location before enabling startup. If you move a portable copy, enable startup again from its new location.
 
 ## Windows system tray
 

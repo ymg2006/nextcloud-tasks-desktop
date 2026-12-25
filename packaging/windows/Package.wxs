@@ -5,7 +5,7 @@
            Version="$(var.AppVersion)"
            UpgradeCode="2c8ddd11-db87-4ae2-ba54-1ef054599199"
            Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" MigrateFeatures="yes" DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="TasksIcon" SourceFile="$(sys.SOURCEFILEDIR)tasks.ico" />
     <Property Id="ARPPRODUCTICON" Value="TasksIcon" />
@@ -28,6 +28,10 @@
           <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="Nextcloud Tasks Desktop" Target="[#AppFile]" Icon="TasksIcon" />
           <RegistryValue Root="HKCU" Key="Software\NextcloudTasksDesktop\Installer" Name="DesktopLink" Type="integer" Value="1" KeyPath="yes" />
         </Component>
+        <Component Id="InstallerIdentity" Guid="*">
+          <RegistryValue Root="HKCU" Key="Software\NextcloudTasksDesktop\Installer" Name="ProductCode" Type="string" Value="[ProductCode]" KeyPath="yes" />
+          <RegistryValue Root="HKCU" Key="Software\NextcloudTasksDesktop\Installer" Name="Executable" Type="string" Value="[#AppFile]" />
+        </Component>
         <Component Id="LaunchAtLogin" Guid="*">
           <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Nextcloud Tasks Desktop" Type="string" Value="&quot;[#AppFile]&quot;" KeyPath="yes" />
         </Component>
@@ -37,6 +41,7 @@
     <StandardDirectory Id="DesktopFolder" />
     <Feature Id="MainFeature" Title="Nextcloud Tasks Desktop">
       <ComponentRef Id="AppExecutable" />
+      <ComponentRef Id="InstallerIdentity" />
       <ComponentRef Id="License" />
       <ComponentRef Id="Notices" />
       <Feature Id="DesktopShortcutFeature" Title="Desktop shortcut" Level="2">

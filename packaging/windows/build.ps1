@@ -24,10 +24,13 @@ try {
     cargo build --release -p nextcloud-tasks-desktop --locked
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     $binary = Join-Path $root 'target/release/nextcloud-tasks-desktop.exe'
-    if (-not $Version) { $Version = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion }
+    $binaryVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
+    if ($Version -and $Version -ne $binaryVersion) { throw 'MSI and application versions must match.' }
+    $Version = $binaryVersion
+    if ($Version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { throw 'A three-part numeric version is required.' }
     $parts = $Version.Split('.') | ForEach-Object { [int]$_ }
     if ($parts[0] -gt 255 -or $parts[1] -gt 255 -or $parts[2] -gt 65535) { throw 'MSI version components are out of range.' }
-    $output = if ($OutputPath) { [System.IO.Path]::GetFullPath($OutputPath, $root) } else { Join-Path $root 'target/installer/nextcloud-tasks-desktop-windows-x64.msi' }
+    $output = if ($OutputPath) { [System.IO.Path]::GetFullPath($OutputPath, $root) } else { Join-Path $root "target/installer/nextcloud-tasks-desktop-$Version-windows-x64.msi" }
     New-Item -ItemType Directory -Force -Path (Split-Path $output) | Out-Null
     if ($SigningThumbprint) {
         $staging = Join-Path $root ('target/installer/sign-' + [guid]::NewGuid())

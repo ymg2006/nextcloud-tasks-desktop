@@ -8,6 +8,7 @@ mod properties;
 mod sorting;
 use collections::Collection;
 mod filters;
+mod startup;
 mod status_settings;
 use tasks_core::StatusDefinition;
 #[cfg(windows)]
@@ -195,6 +196,7 @@ struct Prototype {
     local_counts: HashMap<TaskFilter, u64>,
     statuses: Vec<StatusDefinition>,
     status_editor: status_settings::StatusEditor,
+    startup: startup::Startup,
     screen: Screen,
     sidebar_hidden: bool,
     store: Option<Store>,
@@ -1905,6 +1907,7 @@ impl Prototype {
                 local_counts: HashMap::new(),
                 statuses: StatusDefinition::defaults(),
                 status_editor: Default::default(),
+                startup: Default::default(),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
                 store: Some(store),
@@ -1977,6 +1980,7 @@ impl Prototype {
                 local_counts: HashMap::new(),
                 statuses: StatusDefinition::defaults(),
                 status_editor: Default::default(),
+                startup: Default::default(),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
                 store: None,
@@ -4906,6 +4910,9 @@ impl Prototype {
                     this.search_loading = false;
                 }
                 this.screen = screen;
+                if screen == Screen::Settings {
+                    this.startup.refresh();
+                }
                 if screen == Screen::Connection
                     && (this.accounts.is_empty() || this.adding_account)
                     && let Some(input) = &this.server_input
@@ -8004,7 +8011,29 @@ impl Render for Prototype {
                     .border_1()
                     .border_color(rgb(if light { 0xc8d4e2 } else { 0x435268 }))
                     .bg(rgb(if light { 0xf5f8fc } else { 0x293547 }));
+                let mut general = card()
+                    .child(heading("General"))
+                    .child(
+                        setting_switch(
+                            "start-at-login",
+                            "Start at login",
+                            self.startup.enabled,
+                            light,
+                        )
+                        .disabled(self.startup.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_startup(cx))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette(light, MUTED)))
+                            .child(format!("NextTasks {}", env!("CARGO_PKG_VERSION"))),
+                    );
+                if let Some(error) = &self.startup.error {
+                    general = general.child(div().text_sm().child(error.clone()));
+                }
                 content = content
+                    .child(general)
                     .child(self.status_settings(light, cx))
                     .child(settings_page)
                     .child(
@@ -8231,6 +8260,7 @@ fn main() {
                                                 tray::Action::Settings => {
                                                     state.picker = None;
                                                     state.screen = Screen::Settings;
+                                                    state.startup.refresh();
                                                     cx.notify();
                                                 }
                                             });
@@ -9968,6 +9998,7 @@ mod tests {
             local_counts: HashMap::new(),
             statuses: StatusDefinition::defaults(),
             status_editor: Default::default(),
+            startup: Default::default(),
             screen: Screen::Tasks,
             sidebar_hidden: false,
             store: Some(store),

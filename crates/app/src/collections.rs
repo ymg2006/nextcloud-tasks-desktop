@@ -74,7 +74,13 @@ impl Prototype {
                         b.bg(rgb(palette(light, SURFACE)))
                             .text_color(rgb(palette(light, ACCENT)))
                     })
+                    .w_full()
+                    .items_center()
+                    .justify_between()
                     .child(kind.name())
+                    .when_some(self.badges.total(kind), |button, count| {
+                        button.child(badge(count, self.collection == Some(kind), light))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.can_change_selection() {
                             this.selected_task = None;
@@ -292,4 +298,246 @@ fn navigation_preferences_survive_restart() {
     };
     prefs.save(&db).unwrap();
     assert_eq!(Preferences::load(&db), prefs);
+}
+
+pub(super) fn badge(count: usize, active: bool, light: bool) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .min_w(px(23.))
+        .px_1()
+        .rounded_full()
+        .text_center()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .bg(rgb(if active {
+            palette(light, ACCENT)
+        } else if light {
+            0xe2e9f4
+        } else {
+            0x2a3749
+        }))
+        .text_color(rgb(if active {
+            if light { 0xffffff } else { 0x10141b }
+        } else {
+            palette(light, FOREGROUND)
+        }))
+        .child(count.to_string())
+}
+
+#[derive(Default)]
+pub(super) struct Counts {
+    totals: [usize; 6],
+    lists: HashMap<String, usize>,
+}
+
+pub(super) struct Facts<'a> {
+    pub closed: bool,
+    pub priority: u8,
+    pub start: Option<&'a str>,
+    pub due: Option<&'a str>,
+}
+
+impl<'a> Facts<'a> {
+    pub(super) fn remote(task: &'a RemoteTask) -> Option<Self> {
+        if task.unavailable || task.deletion_id.is_some() {
+            return None;
+        }
+        let todo = &task.todo;
+        Some(Self {
+            closed: matches!(todo.status.as_deref(), Some("COMPLETED" | "CANCELLED")),
+            priority: todo
+                .priority
+                .as_ref()
+                .and_then(|v| v.value.parse().ok())
+                .unwrap_or_default(),
+            start: todo.start.as_ref().map(|d| d.value.as_str()),
+            due: todo.due.as_ref().map(|d| d.value.as_str()),
+        })
+    }
+
+    pub(super) fn matches(&self, kind: Collection, day: NaiveDate) -> bool {
+        kind.includes(self.closed, self.priority, self.start, self.due, day)
+    }
+}
+impl Counts {
+    fn load(store: &Store, day: NaiveDate) -> Result<Self, String> {
+        let mut counts = Self::default();
+        store
+            .visit_local_task_states(|list, closed, priority, start, due| {
+                counts.add(
+                    list,
+                    Facts {
+                        closed,
+                        priority,
+                        start,
+                        due,
+                    },
+                    day,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        for account in store.accounts().map_err(|e| e.to_string())? {
+            for list in store
+                .lists(&account.id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|l| !l.local_only)
+            {
+                for task in remote_view(store, &list.id)?.tasks {
+                    if let Some(facts) = Facts::remote(&task) {
+                        counts.add(&list.id, facts, day)
+                    }
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    pub(super) fn add(&mut self, list: &str, task: Facts<'_>, day: NaiveDate) {
+        for kind in KINDS {
+            if task.matches(kind, day) {
+                self.totals[kind as usize] += 1;
+            }
+        }
+        if !task.closed {
+            if let Some(n) = self.lists.get_mut(list) {
+                *n += 1
+            } else {
+                self.lists.insert(list.into(), 1);
+            }
+        }
+    }
+}
+
+type Stamp = ((u64, i64), NaiveDate);
+#[derive(Default)]
+pub(super) struct Badges {
+    stamp: Option<Stamp>,
+    counts: Option<Counts>,
+    loading: bool,
+    retry_after: Option<std::time::Instant>,
+}
+impl Badges {
+    pub(super) fn total(&self, kind: Collection) -> Option<usize> {
+        self.counts.as_ref().map(|c| c.totals[kind as usize])
+    }
+    pub(super) fn list(&self, id: &str) -> Option<usize> {
+        self.counts
+            .as_ref()
+            .map(|c| c.lists.get(id).copied().unwrap_or_default())
+    }
+}
+
+impl Prototype {
+    fn badge_stamp(&self) -> Option<Stamp> {
+        Some((
+            self.store.as_ref()?.change_stamp().ok()?,
+            chrono::Local::now().date_naive(),
+        ))
+    }
+
+    pub(super) fn refresh_badges(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_hidden || self.badges.loading {
+            return;
+        }
+        if self.lists.is_empty() {
+            self.badges = Badges::default();
+            return;
+        }
+        let Some(stamp) = self.badge_stamp() else {
+            return;
+        };
+        if self.badges.stamp == Some(stamp)
+            || self
+                .badges
+                .retry_after
+                .is_some_and(|time| time > std::time::Instant::now())
+        {
+            return;
+        }
+        let (Some(path), Some(lease)) = (self.database_path.clone(), self.data_lock.clone()) else {
+            return;
+        };
+        self.badges.loading = true;
+        let worker = cx.background_executor().spawn(async move {
+            let _lease = lease;
+            let store = Store::open(path).ok()?;
+            Counts::load(&store, stamp.1).ok()
+        });
+        cx.spawn(async move |this, cx| {
+            let counts = worker.await;
+            let _ = this.update(cx, |state, cx| {
+                state.badges.loading = false;
+                if state.badge_stamp() == Some(stamp) {
+                    state.badges.retry_after = counts
+                        .is_none()
+                        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+                    state.badges.stamp = counts.as_ref().map(|_| stamp);
+                    state.badges.counts = counts;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[test]
+fn badges_match_collections_across_pages_and_closed_tasks() {
+    let mut store = Store::in_memory().unwrap();
+    let account = store
+        .create_account("https://example.test/", "alex")
+        .unwrap();
+    let first = store.create_list(&account, "Work").unwrap();
+    let second = store.create_list(&account, "Home").unwrap();
+    let stamp = store.change_stamp().unwrap();
+    store.create_tasks(&first, &["Task"; 103]).unwrap();
+    let done = store.create_task(&first, "Done").unwrap();
+    store.set_local_task_completion(&done, false, true).unwrap();
+    let planned = store.create_task(&second, "Appointment").unwrap();
+    store
+        .set_unsent_task_due_date(&planned, None, Some("2026-03-01"))
+        .unwrap();
+    let cancelled = store.create_task(&second, "Cancelled").unwrap();
+    let before = store.task_details(&cancelled).unwrap();
+    let mut next = before.clone();
+    next.status = "CANCELLED".into();
+    store
+        .set_local_task_details(&cancelled, &before, &next)
+        .unwrap();
+    assert_ne!(stamp, store.change_stamp().unwrap());
+    let today = chrono::Local::now().date_naive();
+    let counts = Counts::load(&store, today).unwrap();
+    assert_eq!(counts.lists[&first], 103);
+    assert_eq!(counts.lists[&second], 1);
+    assert_eq!(counts.totals[Collection::Closed as usize], 2);
+    for kind in KINDS {
+        assert_eq!(
+            counts.totals[kind as usize],
+            search_cached_tasks(&store, "", Some(kind)).unwrap().0.len()
+        );
+    }
+}
+
+#[test]
+fn badges_include_server_cache_and_new_local_tasks_once() {
+    let mut store = Store::in_memory().unwrap();
+    let account = store
+        .create_account("https://example.test/", "alex")
+        .unwrap();
+    let list = store
+        .register_remote_list(&account, "https://example.test/work/", "Work")
+        .unwrap();
+    let server=tasks_core::RemoteResource{
+        url:"https://example.test/work/a.ics".into(),etag:"\"etag\"".into(),
+        icalendar:b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:a\r\nSUMMARY:Lunch\r\nPRIORITY:1\r\nDUE;VALUE=DATE:20260101\r\nEND:VTODO\r\nEND:VCALENDAR\r\n".to_vec(),
+    };
+    store
+        .record_remote_inventory(&account, &list, &[server])
+        .unwrap();
+    store.create_task(&list, "Local").unwrap();
+    let counts = Counts::load(&store, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()).unwrap();
+    assert_eq!(counts.lists[&list], 2);
+    assert_eq!(counts.totals[Collection::Important as usize], 1);
+    assert_eq!(counts.totals[Collection::Today as usize], 1);
 }

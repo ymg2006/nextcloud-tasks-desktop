@@ -46,39 +46,38 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build release executable
         run: cargo build --release -p nextcloud-tasks-desktop --locked
-      - name: Build and inspect Debian preview
+      - name: Build and inspect Debian
         if: runner.os == 'Linux'
         run: |
           sh packaging/linux/build-deb.sh
           dpkg-deb --info target/installer/*.deb
           dpkg-deb --contents target/installer/*.deb
-      - name: Upload Debian preview
+      - name: Upload Debian
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: nextcloud-tasks-desktop-debian-preview
+          name: nextcloud-tasks-desktop-debian
           path: target/installer/*.deb
           if-no-files-found: error
-      - name: Install WiX for preview packaging
+      - name: Install WiX for packaging
         if: runner.os == 'Windows'
         run: dotnet tool install wix --version 4.0.6 --tool-path target/wix
-      - name: Build preview MSI
+      - name: Build MSI
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./packaging/windows/build-preview.ps1
-      - name: Upload preview MSI
+        run: ./packaging/windows/build.ps1
+      - name: Upload MSI
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: nextcloud-tasks-desktop-windows-preview
-          path: target/installer/nextcloud-tasks-desktop-preview.msi
+          name: nextcloud-tasks-desktop-windows
+          path: target/installer/nextcloud-tasks-desktop-windows-x64.msi
           if-no-files-found: error
-      - name: Build and validate macOS preview bundle
+      - name: Build and validate macOS bundle
         if: runner.os == 'macOS'
         run: |
-          bash packaging/macos/build-preview.sh
-          mv target/installer/nextcloud-tasks-desktop-macos-preview.zip "target/installer/nextcloud-tasks-desktop-macos-${{ runner.arch }}.zip"
-      - name: Upload macOS preview bundle
+          bash packaging/macos/build.sh
+      - name: Upload macOS bundle
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -104,11 +103,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mv nextcloud-tasks-desktop-preview.msi nextcloud-tasks-desktop-windows-x64.msi
           files=(nextcloud-tasks-desktop-windows-x64.msi nextcloud-tasks-desktop-macos-{ARM64,X64}.zip nextcloud-tasks-desktop_*_amd64.deb)
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Nextcloud Tasks Desktop $GITHUB_REF_NAME" \
-            --notes "Preview build for Windows x64, Debian or Ubuntu amd64, and macOS (ARM64 for Apple silicon, X64 for Intel). The installers are unsigned and the macOS apps are not notarized." \
+            --notes "Installers for Windows x64, Debian or Ubuntu amd64, and macOS (ARM64 for Apple silicon, X64 for Intel). The installers are unsigned and the macOS apps are not notarized." \
             "${files[@]}" SHA256SUMS

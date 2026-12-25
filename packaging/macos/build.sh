@@ -30,7 +30,7 @@ if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
 fi
 plutil -lint "$app/Contents/Info.plist"
 lipo "$app/Contents/MacOS/nextcloud-tasks-desktop" -verify_arch "$(uname -m)"
-output="$root/target/installer/nextcloud-tasks-desktop-macos-preview.zip"
+output="$root/target/installer/nextcloud-tasks-desktop-macos-${RUNNER_ARCH:-$(uname -m)}.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$output"
 mkdir "$work/verify"
 ditto -x -k "$output" "$work/verify"

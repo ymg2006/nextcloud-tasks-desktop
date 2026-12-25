@@ -176,6 +176,7 @@ enum Screen {
 }
 
 struct Prototype {
+    badges: collections::Badges,
     preferences: collections::Preferences,
     bulk: Option<(String, Entity<TextareaState>)>,
     editor: properties::Editor,
@@ -1192,6 +1193,12 @@ fn search_cached_tasks(
                 let count = page.len();
                 for (index, task) in page.into_iter().enumerate() {
                     let details = store.task_details(&task.id).map_err(|e| e.to_string())?;
+                    let facts = collections::Facts {
+                        closed: task.completed || details.status == "CANCELLED",
+                        priority: task.priority,
+                        start: details.start_date.as_deref(),
+                        due: task.due_date.as_deref(),
+                    };
                     if collection.map_or_else(
                         || {
                             if let Some(matches) = tag_matches(&query, details.tags.split(',')) {
@@ -1207,15 +1214,7 @@ fn search_cached_tasks(
                             .iter()
                             .any(|v| v.to_lowercase().contains(&query))
                         },
-                        |c| {
-                            c.includes(
-                                task.completed || details.status == "CANCELLED",
-                                task.priority,
-                                details.start_date.as_deref(),
-                                task.due_date.as_deref(),
-                                today,
-                            )
-                        },
+                        |c| facts.matches(c, today),
                     ) {
                         hits.push(SearchHit {
                             list_id: list.id.clone(),
@@ -1256,18 +1255,8 @@ fn search_cached_tasks(
                     let matches = tag_matches(&query, todo.categories.iter().map(String::as_str))
                         .unwrap_or(matches);
                     if collection.map_or(matches, |c| {
-                        !task.unavailable
-                            && task.deletion_id.is_none()
-                            && c.includes(
-                                matches!(todo.status.as_deref(), Some("COMPLETED" | "CANCELLED")),
-                                todo.priority
-                                    .as_ref()
-                                    .and_then(|v| v.value.parse().ok())
-                                    .unwrap_or_default(),
-                                todo.start.as_ref().map(|d| d.value.as_str()),
-                                todo.due.as_ref().map(|d| d.value.as_str()),
-                                today,
-                            )
+                        collections::Facts::remote(&task)
+                            .is_some_and(|facts| facts.matches(c, today))
                     }) {
                         hits.push(SearchHit {
                             list_id: list.id.clone(),
@@ -1904,6 +1893,7 @@ impl Prototype {
                 picker: None,
                 returning_to_date: None,
                 filter: TaskFilter::All,
+                badges: Default::default(),
                 local_counts: [0; 4],
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
@@ -1973,6 +1963,7 @@ impl Prototype {
                 picker: None,
                 returning_to_date: None,
                 filter: TaskFilter::All,
+                badges: Default::default(),
                 local_counts: [0; 4],
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
@@ -2209,6 +2200,7 @@ impl Prototype {
     }
 
     fn scheduler_tick(&mut self, cx: &mut Context<Self>) {
+        self.refresh_badges(cx);
         if self.store.is_none()
             || self.removing_account.is_some()
             || self.discovery_in_progress
@@ -4859,6 +4851,11 @@ impl Prototype {
         light: bool,
         cx: &Context<Self>,
     ) -> Button {
+        let count = match id {
+            "tasks-page" => self.badges.total(Collection::All),
+            "connection-page" => Some(self.accounts.len()),
+            _ => None,
+        };
         action_button(id)
             .w_full()
             .px_3()
@@ -4869,6 +4866,13 @@ impl Prototype {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
             })
             .child(label)
+            .when_some(count, |b, n| {
+                b.items_center().justify_between().child(collections::badge(
+                    n,
+                    self.screen == screen && self.collection.is_none(),
+                    light,
+                ))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.collection.take().is_some() {
                     this.search_results = None;
@@ -4889,6 +4893,7 @@ impl Prototype {
 
 impl Render for Prototype {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_badges(cx);
         let light = light_theme(self.database_path.as_deref());
         let status = self.error.clone().unwrap_or_else(|| {
             if self.pending == 0 {
@@ -5456,6 +5461,18 @@ impl Render for Prototype {
                                             )
                                         }),
                                 )
+                                .w_full()
+                                .items_center()
+                                .gap_1()
+                                .when_some(self.badges.list(&id), |b, n| {
+                                    b.child(collections::badge(
+                                        n,
+                                        selected
+                                            && self.screen == Screen::Tasks
+                                            && self.collection.is_none(),
+                                        light,
+                                    ))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.can_change_selection() {
                                         cx.notify();
@@ -9754,6 +9771,7 @@ mod tests {
             picker: None,
             returning_to_date: None,
             filter: TaskFilter::All,
+            badges: Default::default(),
             local_counts: [0; 4],
             screen: Screen::Tasks,
             sidebar_hidden: false,

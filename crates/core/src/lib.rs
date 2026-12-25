@@ -474,6 +474,16 @@ impl Store {
         Ok(Self { db })
     }
 
+    /// Compare only on the same connection. SQLite tracks writes by other
+    /// connections separately from changes made through this store.
+    pub fn change_stamp(&self) -> Result<(u64, i64), Error> {
+        Ok((
+            self.db.total_changes(),
+            self.db
+                .pragma_query_value(None, "data_version", |r| r.get(0))?,
+        ))
+    }
+
     pub fn notification_settings(&self) -> Result<NotificationSettings, Error> {
         Ok(self.db.query_row(
             "SELECT enabled, privacy_mode FROM notification_settings WHERE id=1",
@@ -2259,6 +2269,33 @@ impl Store {
         offset: u64,
     ) -> Result<Vec<Task>, Error> {
         self.filtered_tasks_page(list_id, limit, offset, true, TaskFilter::All)
+    }
+
+    /// Stream just the local fields needed for navigation counts. Uploaded
+    /// tasks on synced lists are counted from the effective server drafts.
+    pub fn visit_local_task_states(
+        &self,
+        mut visit: impl FnMut(&str, bool, u8, Option<&str>, Option<&str>),
+    ) -> Result<(), Error> {
+        let mut statement=self.db.prepare_cached(
+            "SELECT t.list_id,t.completed OR COALESCE(d.status='CANCELLED',0),t.priority,d.start_date,t.due_date
+             FROM tasks t JOIN task_lists l ON l.id=t.list_id
+             LEFT JOIN task_details d ON d.task_id=t.id
+             WHERE t.deleted=0 AND (l.remote_url IS NULL OR t.remote_url IS NULL)")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let list: String = row.get(0)?;
+            let start: Option<String> = row.get(3)?;
+            let due: Option<String> = row.get(4)?;
+            visit(
+                &list,
+                row.get(1)?,
+                row.get(2)?,
+                start.as_deref(),
+                due.as_deref(),
+            );
+        }
+        Ok(())
     }
 
     /// Keep the same scope as filtered_tasks_page, including pending uploads.

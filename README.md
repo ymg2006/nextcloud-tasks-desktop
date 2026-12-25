@@ -14,7 +14,7 @@ Download a package and its SHA-256 checksum from [Releases](https://github.com/y
 | Debian or Ubuntu amd64 | Install the downloaded package with `sudo apt install ./nextcloud-tasks-desktop_*_amd64.deb`. |
 | macOS | Unzip the ARM64 build for Apple silicon or the X64 build for Intel. Move Nextcloud Tasks to Applications. |
 
-These are preview builds. The Windows installer is unsigned and the macOS app has no Apple notarization. Try a test list before using the client for important tasks.
+The Windows installer is unsigned and the macOS app has no Apple notarization. Try a test list before using the client for important tasks.
 
 ## Connect a server
 

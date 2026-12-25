@@ -27,7 +27,7 @@ try {
     if (-not $Version) { $Version = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion }
     $parts = $Version.Split('.') | ForEach-Object { [int]$_ }
     if ($parts[0] -gt 255 -or $parts[1] -gt 255 -or $parts[2] -gt 65535) { throw 'MSI version components are out of range.' }
-    $output = if ($OutputPath) { [System.IO.Path]::GetFullPath($OutputPath, $root) } else { Join-Path $root 'target/installer/nextcloud-tasks-desktop-preview.msi' }
+    $output = if ($OutputPath) { [System.IO.Path]::GetFullPath($OutputPath, $root) } else { Join-Path $root 'target/installer/nextcloud-tasks-desktop-windows-x64.msi' }
     New-Item -ItemType Directory -Force -Path (Split-Path $output) | Out-Null
     if ($SigningThumbprint) {
         $staging = Join-Path $root ('target/installer/sign-' + [guid]::NewGuid())

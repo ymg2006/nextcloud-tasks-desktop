@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a preview package from a Linux release executable.
+# Build a Debian package from a Linux release executable.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 binary=${1:-"$root/target/release/nextcloud-tasks-desktop"}
@@ -19,7 +19,7 @@ mkdir -p "$docs"
 install -m 644 "$root/LICENSE" "$docs/copyright"
 python3 "$root/scripts/third-party.py"
 install -m 644 "$root/target/THIRD-PARTY.txt" "$docs/"
-printf 'Source: nextcloud-tasks-desktop\nSection: misc\nPriority: optional\nMaintainer: Nextcloud Tasks Desktop contributors\n\nPackage: nextcloud-tasks-desktop\nArchitecture: any\nDescription: Nextcloud Tasks desktop preview\n' > "$stage/debian/control"
+printf 'Source: nextcloud-tasks-desktop\nSection: misc\nPriority: optional\nMaintainer: Nextcloud Tasks Desktop contributors\n\nPackage: nextcloud-tasks-desktop\nArchitecture: any\nDescription: Nextcloud Tasks Desktop\n' > "$stage/debian/control"
 printf 'Package: nextcloud-tasks-desktop\nVersion: %s\nArchitecture: %s\n' "$version" "$arch" > "$stage/debian/nextcloud-tasks-desktop/DEBIAN/control"
 dependency_output=$(cd "$stage" && dpkg-shlibdeps -O -edebian/nextcloud-tasks-desktop/usr/bin/nextcloud-tasks-desktop)
 deps=$(printf '%s\n' "$dependency_output" | sed -n 's/^shlibs:Depends=//p')
@@ -32,7 +32,7 @@ Maintainer: Nextcloud Tasks Desktop contributors
 Section: misc
 Priority: optional
 Depends: $deps, libfontconfig1, libwayland-client0, libwayland-cursor0, libvulkan1
-Description: Nextcloud Tasks desktop preview
+Description: Nextcloud Tasks Desktop
  A desktop client for locally cached and synchronized Nextcloud tasks.
 EOF
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}

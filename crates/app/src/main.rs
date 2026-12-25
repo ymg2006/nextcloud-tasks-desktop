@@ -79,11 +79,15 @@ fn shortcut(key: &gpui::Keystroke) -> Option<&str> {
 }
 
 fn set_light_theme(database_path: &Path, light: bool) -> std::io::Result<()> {
+    set_flag(database_path, "light-theme", light)
+}
+
+fn set_flag(database_path: &Path, name: &str, enabled: bool) -> std::io::Result<()> {
     let dir = database_path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing data directory")
     })?;
-    let path = dir.join("light-theme");
-    if light {
+    let path = dir.join(name);
+    if enabled {
         OpenOptions::new()
             .write(true)
             .create(true)
@@ -4967,6 +4971,41 @@ impl Render for Prototype {
                 },
             )),
         );
+        #[cfg(windows)]
+        if self.screen == Screen::Settings {
+            settings_page = settings_page.child(
+                div()
+                    .mt_3()
+                    .text_sm()
+                    .text_color(rgb(palette(light, MUTED)))
+                    .child("System tray"),
+            );
+            for (id, label, key) in [
+                (
+                    "tray-minimize",
+                    "Minimize to tray",
+                    tray::OptionKey::Minimize,
+                ),
+                ("tray-close", "Close to tray", tray::OptionKey::Close),
+            ] {
+                settings_page = settings_page.child(
+                    setting_switch(id, label, key.enabled(self.database_path.as_deref()), light)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.error = key
+                                .toggle(this.database_path.as_deref())
+                                .err()
+                                .map(|e| format!("Could not save tray setting: {e}"));
+                            cx.notify();
+                        })),
+                );
+            }
+            settings_page = settings_page.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette(light, MUTED)))
+                    .child("Sync and reminders stay active. Right-click the icon to quit."),
+            );
+        }
         if let Some(Ok(settings)) = self.store.as_ref().map(Store::notification_settings) {
             settings_page = settings_page
                 .child(
@@ -5710,6 +5749,14 @@ impl Render for Prototype {
             Some(list.id.as_str()) == self.selected_list.as_deref()
                 && (list.local_only || list.can_create == Some(true))
         });
+        #[cfg(windows)]
+        tray::set_can_create(
+            can_create
+                && !self
+                    .bulk
+                    .as_ref()
+                    .is_some_and(|(id, _)| Some(id) == self.selected_list.as_ref()),
+        );
         let selected_list = self
             .lists
             .iter()
@@ -7981,6 +8028,49 @@ impl Render for Prototype {
     }
 }
 
+impl Prototype {
+    fn focus_task_field(&mut self, search: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = if search {
+            self.search_input.clone()
+        } else {
+            let available = self.lists.iter().any(|list| {
+                Some(list.id.as_str()) == self.selected_list.as_deref()
+                    && (list.local_only || list.can_create == Some(true))
+            });
+            if available {
+                self.task_input.clone()
+            } else {
+                self.screen = Screen::Tasks;
+                self.error = Some("Select a writable list to add a task.".into());
+                cx.notify();
+                None
+            }
+        };
+        if let Some(input) = input {
+            if window.viewport_size().width < px(760.)
+                && (self.selected_task.is_some() || self.selected_remote.is_some())
+            {
+                if !self.can_change_selection() {
+                    cx.notify();
+                    return;
+                }
+                self.selected_remote = None;
+                self.selected_task = None;
+            }
+            if !search {
+                self.collection = None;
+                self.search_results = None;
+                self.search_generation += 1;
+                self.search_loading = false;
+                self.picker = None;
+            }
+            self.screen = Screen::Tasks;
+            cx.notify();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+}
+
 fn activate_task_window(window: &mut Window) {
     #[cfg(windows)]
     tray::restore(window);
@@ -8106,13 +8196,42 @@ fn main() {
                     prototype.start_reminder_scheduler(cx);
                     prototype
                 });
-                #[cfg(windows)]
-                if !tray::install(window) {
-                    eprintln!(
-                        "Windows notification area unavailable. The main window remains usable."
-                    );
-                }
                 let window_handle = window.window_handle();
+                #[cfg(windows)]
+                {
+                    let (tx, rx) = async_channel::unbounded();
+                    if tray::install(window, view.read(cx).database_path.as_deref(), tx) {
+                        let weak = view.downgrade();
+                        cx.spawn(async move |cx| {
+                            while let Ok(action) = rx.recv().await {
+                                if window_handle
+                                    .update(cx, |_, window, cx| {
+                                        if let Some(view) = weak.upgrade() {
+                                            view.update(cx, |state, cx| match action {
+                                                tray::Action::NewTask => {
+                                                    state.focus_task_field(false, window, cx)
+                                                }
+                                                tray::Action::Settings => {
+                                                    state.picker = None;
+                                                    state.screen = Screen::Settings;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    } else {
+                        eprintln!(
+                            "Windows notification area unavailable. The main window remains usable."
+                        );
+                    }
+                }
                 let shortcuts_view = view.downgrade();
                 cx.intercept_keystrokes(move |event, window, cx| {
                     let key = &event.keystroke;
@@ -8149,35 +8268,7 @@ fn main() {
                     match action {
                         "search" | "new" => {
                             view.update(cx, |state, cx| {
-                                let input = if action == "search" {
-                                    state.search_input.clone()
-                                } else {
-                                    let available = state.lists.iter().any(|list| {
-                                        Some(list.id.as_str()) == state.selected_list.as_deref()
-                                            && (list.local_only || list.can_create == Some(true))
-                                    });
-                                    if available {
-                                        state.task_input.clone()
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some(input) = input {
-                                    if window.viewport_size().width < px(760.)
-                                        && (state.selected_task.is_some()
-                                            || state.selected_remote.is_some())
-                                    {
-                                        if !state.can_change_selection() {
-                                            cx.notify();
-                                            return;
-                                        }
-                                        state.selected_remote = None;
-                                        state.selected_task = None;
-                                    }
-                                    state.screen = Screen::Tasks;
-                                    cx.notify();
-                                    input.update(cx, |input, cx| input.focus(window, cx));
-                                }
+                                state.focus_task_field(action == "search", window, cx);
                             });
                             cx.stop_propagation();
                         }

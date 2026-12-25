@@ -1,4 +1,4 @@
-//! Use the existing GPUI window thread for Explorer callbacks. Closing still exits.
+//! Use the existing GPUI window thread for Explorer callbacks. Only hide while Explorer has a working icon.
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::{
     Win32::{
@@ -12,6 +12,58 @@ use windows_sys::{
 const CALLBACK: u32 = WM_APP + 0x451;
 const ID: usize = 0x5441534b;
 
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+};
+
+#[derive(Clone, Copy)]
+pub enum OptionKey {
+    Minimize,
+    Close,
+}
+impl OptionKey {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Minimize => "minimize-to-tray",
+            Self::Close => "close-to-tray",
+        }
+    }
+    pub fn enabled(self, db: Option<&Path>) -> bool {
+        db.and_then(Path::parent)
+            .is_some_and(|dir| dir.join(self.file()).is_file())
+    }
+    pub fn toggle(self, db: Option<&Path>) -> std::io::Result<()> {
+        let path = db.ok_or_else(|| std::io::Error::other("Local database unavailable"))?;
+        super::set_flag(path, self.file(), !self.enabled(db))?;
+        load(db);
+        Ok(())
+    }
+}
+
+pub enum Action {
+    NewTask,
+    Settings,
+}
+
+// The application has one main window. All access, including subclass callbacks,
+// stays on its UI thread. Never hold a borrow across a Windows call.
+thread_local! {
+    static CAN_CREATE: Cell<bool> = const { Cell::new(false) };
+    static READY: Cell<bool> = const { Cell::new(false) };
+    static MINIMIZE: Cell<bool> = const { Cell::new(false) };
+    static CLOSE: Cell<bool> = const { Cell::new(false) };
+    static ACTIONS: RefCell<Option<async_channel::Sender<Action>>> = const { RefCell::new(None) };
+}
+pub fn set_can_create(value: bool) {
+    CAN_CREATE.set(value);
+}
+
+fn load(db: Option<&Path>) {
+    MINIMIZE.set(OptionKey::Minimize.enabled(db));
+    CLOSE.set(OptionKey::Close.enabled(db));
+}
+
 pub fn restore(window: &gpui::Window) {
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(handle) = handle.as_raw()
@@ -21,7 +73,11 @@ pub fn restore(window: &gpui::Window) {
     }
 }
 
-pub fn install(window: &gpui::Window) -> bool {
+pub fn install(
+    window: &gpui::Window,
+    db: Option<&Path>,
+    actions: async_channel::Sender<Action>,
+) -> bool {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return false;
     };
@@ -40,6 +96,9 @@ pub fn install(window: &gpui::Window) -> bool {
             return false;
         }
     }
+    load(db);
+    ACTIONS.replace(Some(actions));
+    READY.set(true);
     true
 }
 
@@ -85,13 +144,32 @@ unsafe extern "system" fn callback(
     // All handles are used on the owning UI thread. Explorer can restart while hidden.
     unsafe {
         if msg == WM_NCDESTROY {
+            READY.set(false);
+            ACTIONS.take();
             notify(hwnd, NIM_DELETE);
             RemoveWindowSubclass(hwnd, Some(callback), id);
         } else if msg as usize == restart {
-            if !notify(hwnd, NIM_ADD) && IsWindowVisible(hwnd) == 0 {
+            READY.set(notify(hwnd, NIM_ADD));
+            if !READY.get() && IsWindowVisible(hwnd) == 0 {
                 show(hwnd);
             }
-        } else if msg == CALLBACK && wp == 1 {
+        } else if READY.get() {
+            if (msg == WM_CLOSE && CLOSE.get())
+                || (msg == WM_SYSCOMMAND && wp & 0xfff0 == SC_MINIMIZE as usize && MINIMIZE.get())
+            {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            // Some shells minimize through ShowWindow instead of WM_SYSCOMMAND.
+            if msg == WM_SIZE
+                && wp == SIZE_MINIMIZED as usize
+                && MINIMIZE.get()
+                && IsWindowVisible(hwnd) != 0
+            {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        if msg == CALLBACK && wp == 1 {
             match lp as u32 {
                 WM_LBUTTONUP => show(hwnd),
                 WM_RBUTTONUP => menu(hwnd),
@@ -113,8 +191,21 @@ unsafe fn menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
-        AppendMenuW(menu, MF_STRING, 1, w!("Show tasks"));
-        AppendMenuW(menu, MF_STRING, 2, w!("Hide to tray"));
+        AppendMenuW(menu, MF_STRING, 1, w!("Open Nextcloud Tasks"));
+        AppendMenuW(
+            menu,
+            if CAN_CREATE.get() {
+                MF_STRING
+            } else {
+                MF_GRAYED
+            },
+            4,
+            w!("New task"),
+        );
+        AppendMenuW(menu, MF_STRING, 5, w!("Settings"));
+        if IsWindowVisible(hwnd) != 0 {
+            AppendMenuW(menu, MF_STRING, 2, w!("Hide to tray"));
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, 3, w!("Quit"));
         SetForegroundWindow(hwnd);
@@ -135,9 +226,45 @@ unsafe fn menu(hwnd: HWND) {
                 ShowWindow(hwnd, SW_HIDE);
             }
             3 => {
+                CLOSE.set(false);
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            4 | 5 => {
+                show(hwnd);
+                ACTIONS.with_borrow(|sender| {
+                    if let Some(sender) = sender {
+                        let _ = sender.try_send(if action == 4 {
+                            Action::NewTask
+                        } else {
+                            Action::Settings
+                        });
+                    }
+                });
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tray_preferences_are_independent_and_survive_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let path = Some(db.as_path());
+        load(path);
+        assert!(!MINIMIZE.get() && !CLOSE.get());
+        OptionKey::Close.toggle(path).unwrap();
+        assert!(!MINIMIZE.get() && CLOSE.get());
+        OptionKey::Minimize.toggle(path).unwrap();
+        load(None);
+        load(path);
+        assert!(MINIMIZE.get() && CLOSE.get());
+        OptionKey::Close.toggle(path).unwrap();
+        assert!(MINIMIZE.get() && !CLOSE.get());
+        assert!(OptionKey::Minimize.toggle(None).is_err());
+        assert!(MINIMIZE.get());
     }
 }

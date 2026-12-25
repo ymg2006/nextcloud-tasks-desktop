@@ -16,6 +16,12 @@ Download a package and its SHA-256 checksum from [Releases](https://github.com/y
 
 The Windows installer is unsigned and the macOS app has no Apple notarization. Try a test list before using the client for important tasks.
 
+## Windows system tray
+
+In **Settings → System tray**, turn on **Minimize to tray**, **Close to tray**, or both. Both options start off. Sync and reminders continue while the window is hidden.
+
+Click the tray icon to restore the window. Right-click it to add a task to the selected writable list, open Settings, hide the window, or quit the app.
+
 ## Connect a server
 
 Open **Connection** and enter your Nextcloud HTTPS address, including any path after the hostname. Choose **Sign in with browser** and approve access in Nextcloud. If you connect manually, use an app password. Credentials go into Windows Credential Manager, macOS Keychain or Linux Secret Service.

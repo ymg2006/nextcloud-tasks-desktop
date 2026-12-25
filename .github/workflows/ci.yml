@@ -1,0 +1,114 @@
+name: Desktop CI
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/app/Cargo.toml)
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build release executable
+        run: cargo build --release -p nextcloud-tasks-desktop --locked
+      - name: Build and inspect Debian preview
+        if: runner.os == 'Linux'
+        run: |
+          sh packaging/linux/build-deb.sh
+          dpkg-deb --info target/installer/*.deb
+          dpkg-deb --contents target/installer/*.deb
+      - name: Upload Debian preview
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nextcloud-tasks-desktop-debian-preview
+          path: target/installer/*.deb
+          if-no-files-found: error
+      - name: Install WiX for preview packaging
+        if: runner.os == 'Windows'
+        run: dotnet tool install wix --version 4.0.6 --tool-path target/wix
+      - name: Build preview MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/build-preview.ps1
+      - name: Upload preview MSI
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nextcloud-tasks-desktop-windows-preview
+          path: target/installer/nextcloud-tasks-desktop-preview.msi
+          if-no-files-found: error
+      - name: Build and validate macOS preview bundle
+        if: runner.os == 'macOS'
+        run: |
+          bash packaging/macos/build-preview.sh
+          mv target/installer/nextcloud-tasks-desktop-macos-preview.zip "target/installer/nextcloud-tasks-desktop-macos-${{ runner.arch }}.zip"
+      - name: Upload macOS preview bundle
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nextcloud-tasks-desktop-macos-${{ runner.arch }}
+          path: target/installer/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: nextcloud-tasks-desktop-*
+          merge-multiple: true
+          path: packages
+      - name: Verify the packages and publish the release
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mv nextcloud-tasks-desktop-preview.msi nextcloud-tasks-desktop-windows-x64.msi
+          files=(nextcloud-tasks-desktop-windows-x64.msi nextcloud-tasks-desktop-macos-{ARM64,X64}.zip nextcloud-tasks-desktop_*_amd64.deb)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Nextcloud Tasks Desktop $GITHUB_REF_NAME" \
+            --notes "Preview build for Windows x64, Debian or Ubuntu amd64, and macOS (ARM64 for Apple silicon, X64 for Intel). The installers are unsigned and the macOS apps are not notarized." \
+            "${files[@]}" SHA256SUMS

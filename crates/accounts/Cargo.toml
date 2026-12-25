@@ -1,0 +1,11 @@
+[package]
+name = "tasks-accounts"
+version = "0.1.0"
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tasks-core = { path = "../core" }
+tasks-auth = { path = "../auth" }
+thiserror.workspace = true
+uuid.workspace = true

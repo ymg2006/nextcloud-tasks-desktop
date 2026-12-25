@@ -1,0 +1,35 @@
+Nextcloud Tasks Desktop License
+MIT-based terms with cloud service and AI restrictions
+
+Copyright (c) 2026 ymg2006 and contributors
+
+Permission is granted free of charge to use, copy, modify, combine, publish,
+distribute, sublicense and sell copies of this software and its accompanying
+documentation, subject to all conditions below.
+
+1. Include this entire license and copyright notice in every copy or
+   substantial portion of the software. Any sublicense must preserve these
+   conditions.
+
+2. Cloud services. You may not offer or operate the software or a modified
+   version as a hosted, managed, cloud or software-as-a-service product for
+   third parties, whether paid or free. This restriction does not prevent
+   running a personal or internal copy, connecting the desktop client to a
+   hosted or self-hosted Nextcloud server, or hosting source code, builds,
+   tests, backups and release files.
+
+3. Artificial intelligence. You may not use this software, its source code,
+   documentation or derivatives to develop, train, fine-tune, test, evaluate
+   or operate AI or machine learning models or systems. This includes using
+   the material as model input or in retrieval indexes, datasets or benchmarks,
+   and integrating the software into an AI product or service.
+
+Uses excluded above require separate prior written permission from the
+copyright holders. Third-party components retain their own licenses.
+
+THE SOFTWARE IS PROVIDED AS IS, WITHOUT EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE
+AND NON-INFRINGEMENT. TO THE EXTENT PERMITTED BY LAW, THE AUTHORS AND
+COPYRIGHT HOLDERS ARE NOT LIABLE FOR CLAIMS, DAMAGES OR OTHER LIABILITY
+ARISING FROM THE SOFTWARE, ITS USE OR OTHER DEALINGS IN IT, WHETHER IN
+CONTRACT, TORT OR OTHERWISE.

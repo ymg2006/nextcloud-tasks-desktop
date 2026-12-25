@@ -1,0 +1,14 @@
+/target/
+/.vscode/
+/docs/
+*.db
+*.db-shm
+*.db-wal
+/prototypes/
+*.sqlite3*
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+.DS_Store

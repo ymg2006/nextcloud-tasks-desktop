@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Nextcloud Tasks Desktop Preview"
+           Manufacturer="Nextcloud Tasks Desktop"
+           Version="$(var.AppVersion)"
+           UpgradeCode="2c8ddd11-db87-4ae2-ba54-1ef054599199"
+           Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="TasksIcon" SourceFile="$(sys.SOURCEFILEDIR)tasks.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TasksIcon" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Nextcloud Tasks Desktop Preview">
+        <Component Id="AppExecutable" Guid="*">
+          <File Id="AppFile" Source="$(var.AppBinary)" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Nextcloud Tasks Desktop Preview" Icon="TasksIcon">
+              <ShortcutProperty Key="System.AppUserModel.ID" Value="org.nextcloudtasks.desktop" />
+            </Shortcut>
+          </File>
+        </Component>
+        <Component Id="License" Guid="*">
+          <File Source="$(sys.SOURCEFILEDIR)../../LICENSE" KeyPath="yes" />
+        </Component>
+        <Component Id="Notices" Guid="*">
+          <File Source="$(sys.SOURCEFILEDIR)../../target/THIRD-PARTY.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="DesktopLink" Guid="*">
+          <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="Nextcloud Tasks Desktop Preview" Target="[#AppFile]" Icon="TasksIcon" />
+          <RegistryValue Root="HKCU" Key="Software\NextcloudTasksDesktop\Preview" Name="DesktopLink" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <Component Id="LaunchAtLogin" Guid="*">
+          <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Nextcloud Tasks Desktop Preview" Type="string" Value="&quot;[#AppFile]&quot;" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+    <Feature Id="MainFeature" Title="Nextcloud Tasks Desktop Preview">
+      <ComponentRef Id="AppExecutable" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="Notices" />
+      <Feature Id="DesktopShortcutFeature" Title="Desktop shortcut" Level="2">
+        <ComponentRef Id="DesktopLink" />
+      </Feature>
+      <Feature Id="StartupFeature" Title="Start at sign-in" Level="2">
+        <ComponentRef Id="LaunchAtLogin" />
+      </Feature>
+    </Feature>
+  </Package>
+</Wix>

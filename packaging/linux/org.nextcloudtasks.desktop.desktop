@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Nextcloud Tasks
+Comment=Manage Nextcloud tasks
+Exec=nextcloud-tasks-desktop
+Icon=org.nextcloudtasks.desktop
+Terminal=false
+Categories=Office;ProjectManagement;
+StartupNotify=true

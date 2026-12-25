@@ -1,0 +1,1 @@
+CREATE TABLE task_details (task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, start_date TEXT, status TEXT NOT NULL, percent INTEGER NOT NULL, location TEXT NOT NULL, tags TEXT NOT NULL, url TEXT NOT NULL, class TEXT NOT NULL);

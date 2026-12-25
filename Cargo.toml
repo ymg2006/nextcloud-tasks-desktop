@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/core", "crates/auth", "crates/accounts", "crates/caldav", "crates/sync", "crates/ical", "crates/app"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license-file = "LICENSE"
+
+[workspace.dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+thiserror = "2"

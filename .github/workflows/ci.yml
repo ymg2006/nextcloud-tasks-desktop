@@ -46,34 +46,41 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build release executable
         run: cargo build --release -p nextcloud-tasks-desktop --locked
-      - name: Fetch and verify the 0.1.9 upgrade fixture
+      # Keep the upgrade tests reproducible even when old releases are retired.
+      - name: Check out the 0.1.9 upgrade fixture
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ymg2006/nextcloud-tasks-desktop
+          ref: 38d237d113431eedbf9d21a76dbb0535259cdfee
+          persist-credentials: false
+          path: target/baseline
+      - name: Install WiX for packaging
+        if: runner.os == 'Windows'
+        run: dotnet tool install wix --version 4.0.6 --tool-path target/wix
+      - name: Build previous Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./target/baseline/packaging/windows/build.ps1 -WixPath (Resolve-Path target/wix/wix.exe).Path
+      - name: Build previous Linux or macOS package
+        if: runner.os != 'Windows'
+        working-directory: target/baseline
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Windows-X64) file=nextcloud-tasks-desktop-windows-x64.msi
-              hash=3a972684934208adcb36635e7747dba323b4622f92b39db2ba4fda51906c1163 ;;
-            Linux-X64) file=nextcloud-tasks-desktop_0.1.9_amd64.deb
-              hash=9314e101667cb64a5f2cf64afa0858da1b95c79f5cf6bd6441773e964021c89b ;;
-            macOS-ARM64) file=nextcloud-tasks-desktop-macos-ARM64.zip
-              hash=d986d77080226e791d33543d105f074bd304f5d6212c2b9160a792de9f105b8b ;;
-            macOS-X64) file=nextcloud-tasks-desktop-macos-X64.zip
-              hash=02568be37187d812f7164256ef1f0f0c86b6af9a2b82db7b891255476229050c ;;
-          esac
-          mkdir -p target/previous
-          gh release download v0.1.9 -R ymg2006/nextcloud-tasks-desktop -p "$file" -D target/previous
-          python_cmd=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; fi
-          "$python_cmd" -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "target/previous/$file" "$hash"
+          cargo build --release -p nextcloud-tasks-desktop --locked
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sh packaging/linux/build-deb.sh
+          else
+            bash packaging/macos/build.sh
+          fi
       - name: Build and inspect Debian
         if: runner.os == 'Linux'
         run: |
           sh packaging/linux/build-deb.sh
           dpkg-deb --info target/installer/*.deb
           dpkg-deb --contents target/installer/*.deb
-          sudo apt-get install -y ./target/previous/*.deb
+          sudo apt-get install -y ./target/baseline/target/installer/*.deb
+          test "$(dpkg-query -W -f='${Version}' nextcloud-tasks-desktop)" = 0.1.9
           sudo apt-get install -y ./target/installer/*.deb
           test "$(dpkg-query -W -f='${Version}' nextcloud-tasks-desktop)" = "$(dpkg-deb -f target/installer/*.deb Version)"
           cmp /usr/bin/nextcloud-tasks-desktop target/release/nextcloud-tasks-desktop
@@ -84,9 +91,6 @@ jobs:
           name: nextcloud-tasks-desktop-debian
           path: target/installer/*.deb
           if-no-files-found: error
-      - name: Install WiX for packaging
-        if: runner.os == 'Windows'
-        run: dotnet tool install wix --version 4.0.6 --tool-path target/wix
       - name: Build MSI
         if: runner.os == 'Windows'
         shell: pwsh
@@ -95,7 +99,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $old = Get-Item target/previous/*.msi
+          $old = Get-Item target/baseline/target/installer/*.msi
+          if ((Get-Item target/baseline/target/release/nextcloud-tasks-desktop.exe).VersionInfo.ProductVersion -ne "0.1.9") { throw "Unexpected upgrade fixture version." }
           $new = Get-Item target/installer/*.msi
           ./packaging/windows/test-upgrade.ps1 -OldMsi $old.FullName -NewMsi $new.FullName
       - name: Upload MSI
@@ -111,7 +116,7 @@ jobs:
           bash packaging/macos/build.sh
           app="/Applications/Nextcloud Tasks.app"
           test ! -e "$app"
-          sudo ditto -x -k target/previous/*.zip /Applications
+          sudo ditto -x -k target/baseline/target/installer/*.zip /Applications
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = 0.1.9
           sudo installer -pkg target/installer/*.pkg -target /
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/app/Cargo.toml)
@@ -151,5 +156,5 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "NextTasks $GITHUB_REF_NAME" \
-            --notes "Quit NextTasks, then run the installer for your platform. Use Settings → General → Start at login to launch NextTasks automatically. macOS packages are available for Apple silicon (ARM64) and Intel (X64). The installers are unsigned and the macOS apps are not notarized." \
+            --notes-from-tag \
             "${files[@]}" SHA256SUMS

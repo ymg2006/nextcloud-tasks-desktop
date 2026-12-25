@@ -154,7 +154,10 @@ jobs:
           files=(nextcloud-tasks-desktop-"$version"-windows-x64.msi nextcloud-tasks-desktop-"$version"-macos-{ARM64,X64}.{pkg,zip} nextcloud-tasks-desktop_"${version}"_amd64.deb)
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.message' > notes.md
+          grep -q '[^[:space:]]' notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "NextTasks $GITHUB_REF_NAME" \
-            --notes-from-tag \
+            --notes-file notes.md \
             "${files[@]}" SHA256SUMS

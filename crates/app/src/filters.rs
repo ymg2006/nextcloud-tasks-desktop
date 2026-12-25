@@ -6,8 +6,8 @@ use gpui::{Context, div, prelude::*, px, rgb};
 
 const TABS: [(TaskFilter, &str); 4] = [
     (TaskFilter::All, "All"),
-    (TaskFilter::Doing, "Doing"),
     (TaskFilter::Planned, "Planned"),
+    (TaskFilter::Doing, "Doing"),
     (TaskFilter::Done, "Done"),
 ];
 
@@ -72,7 +72,9 @@ impl RemoteView {
 pub(super) fn empty_message(filter: TaskFilter) -> &'static str {
     match filter {
         TaskFilter::Doing => "No active tasks. Add a task below to get started.",
-        TaskFilter::Planned => "No planned tasks. Choose a due date to plan a task.",
+        TaskFilter::Planned => {
+            "To plan a task, set its status to Not started and save a start date or due date."
+        }
         TaskFilter::Done => "No completed tasks yet.",
         TaskFilter::All => "Add your first task below.",
     }

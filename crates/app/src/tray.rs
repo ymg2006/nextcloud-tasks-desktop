@@ -125,7 +125,7 @@ unsafe fn notify(hwnd: HWND, event: NOTIFY_ICON_MESSAGE) -> bool {
         hIcon: unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _) },
         ..Default::default()
     };
-    for (unit, value) in icon.szTip.iter_mut().zip("Nextcloud Tasks".encode_utf16()) {
+    for (unit, value) in icon.szTip.iter_mut().zip(super::APP_TITLE.encode_utf16()) {
         *unit = value;
     }
     unsafe { !icon.hIcon.is_null() && Shell_NotifyIconW(event, &icon) != 0 }
@@ -283,7 +283,7 @@ unsafe fn menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
-        AppendMenuW(menu, MF_STRING, 1, w!("Open Nextcloud Tasks"));
+        AppendMenuW(menu, MF_STRING, 1, w!("Open NextTasks"));
         AppendMenuW(
             menu,
             if CAN_CREATE.get() {

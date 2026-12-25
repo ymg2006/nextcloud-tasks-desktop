@@ -1,4 +1,4 @@
-# Nextcloud Tasks Desktop
+# NextTasks
 
 A desktop client for [Nextcloud Tasks](https://github.com/nextcloud/tasks). It keeps a local copy of your lists so you can read tasks and queue changes while offline. This is an independent project.
 
@@ -27,6 +27,10 @@ Click the tray icon to restore the window. Right-click it to add a task to the s
 Open **Connection** and enter your Nextcloud HTTPS address, including any path after the hostname. Choose **Sign in with browser** and approve access in Nextcloud. If you connect manually, use an app password. Credentials go into Windows Credential Manager, macOS Keychain or Linux Secret Service.
 
 Select a list and type a title in **Add a task**. Press Enter to save it. **Add multiple** takes one title per line. Drag a task onto another task to make it a subtask.
+
+## Plan a task
+
+Open the task, select **Choose due date**, pick a day, and select **Save due date**. A start date also works. If the task is already **In progress**, change its status to **Not started** to move it from **Doing** to **Planned**.
 
 ## Where is my task?
 

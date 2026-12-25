@@ -58,6 +58,8 @@ fn palette(light: bool, color: u32) -> u32 {
     }
 }
 
+const APP_TITLE: &str = "NextTasks";
+
 fn light_theme(database_path: Option<&Path>) -> bool {
     database_path
         .and_then(Path::parent)
@@ -4643,7 +4645,7 @@ impl Prototype {
             Some(Ok(settings)) if settings.enabled => {
                 cx.show_system_notification(gpui::SystemNotification {
                     tag: "nextcloud-tasks-test".into(),
-                    title: "Nextcloud Tasks".into(),
+                    title: APP_TITLE.into(),
                     body: "This is a test notification.".into(),
                     actions: Vec::new(),
                 });
@@ -5794,7 +5796,7 @@ impl Render for Prototype {
                     .mt_8()
                     .gap_3()
                     .child(heading(if self.accounts.is_empty() {
-                        "Welcome to Nextcloud Tasks"
+                        "Welcome to NextTasks"
                     } else {
                         "No lists yet"
                     }))
@@ -7483,7 +7485,7 @@ impl Render for Prototype {
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(palette(light, ACCENT)))
-                    .child(if compact { "Tasks" } else { "Nextcloud Tasks" }),
+                    .child(APP_TITLE),
             )
             .child(div().flex_1());
         if self.screen == Screen::Tasks
@@ -8090,7 +8092,7 @@ fn main() {
     };
     let prototype = Prototype::load(data_dir);
     gpui_platform::application().run(move |cx: &mut App| {
-        cx.set_app_identity("org.nextcloudtasks.desktop", "Nextcloud Tasks");
+        cx.set_app_identity("org.nextcloudtasks.desktop", APP_TITLE);
         gpui_base::init(cx);
         let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
         cx.open_window(
@@ -8099,6 +8101,7 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
+                window.set_window_title(APP_TITLE);
                 let mut prototype = prototype;
                 prototype.task_input =
                     Some(cx.new(|cx| InputState::new(window, cx).placeholder("＋  Add a task")));

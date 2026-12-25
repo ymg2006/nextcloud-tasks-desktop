@@ -28,9 +28,19 @@ Open **Connection** and enter your Nextcloud HTTPS address, including any path a
 
 Select a list and type a title in **Add a task**. Press Enter to save it. **Add multiple** takes one title per line. Drag a task onto another task to make it a subtask.
 
-## Plan a task
+## Task statuses and filters
 
-Open the task, select **Choose due date**, pick a day, and select **Save due date**. A start date also works. If the task is already **In progress**, change its status to **Not started** to move it from **Doing** to **Planned**.
+Open a task and choose **Status** in **Task details**. New tasks start in **Planned**. Choose **Doing** when you start work, **Done** when you finish, or **Cancelled** if you drop the task. Changing a date leaves its status alone.
+
+Each status has a filter above the list. Its count covers every page, including tasks waiting to upload. **All** shows the whole list. The sidebar counts open tasks across lists. **Closed tasks** includes both done and cancelled tasks.
+
+### Customize your statuses
+
+In **Settings → Task statuses**, enter a name such as *Waiting for review* and press Enter or select **Add status**. Use **Rename** and the arrow buttons to change names and order. The same names appear on task cards, in the status picker, and above the list.
+
+You can rename and reorder the four built-in statuses. They correspond to Nextcloud’s not started, in progress, completed, and cancelled states. Custom statuses use Nextcloud’s not started state. Custom assignments, names, and order stay on this device. Removing a custom status moves its tasks to the built-in Planned status, even if you renamed it.
+
+For a task already on Nextcloud, changing its underlying status requires a connection and write access. Finish syncing pending completion changes first.
 
 ## Where is my task?
 
@@ -46,9 +56,9 @@ Check the label below the title or in **Task details**.
 
 A conflict means the server and local versions need review. If the connection drops during a save, refresh the list before trying again. Some changes, including moves and edits under **More properties**, need a live connection.
 
-## Plan a task
+## Dates and reminders
 
-Select a task and choose **Choose due date**. To get a notification, choose **Set local reminder**, pick a date, check the time and save. Local reminders work while the app is running. Setting a due date alone won’t send a notification.
+Select a task, open **Choose due date**, pick a day, and select **Save due date**. To get a notification, choose **Set local reminder**, pick a date, check the time and save. Local reminders work while the app is running. Setting a due date alone won’t send a notification.
 
 ![Choosing a reminder date for a task](docs/screenshots/tasks-reminder.png)
 

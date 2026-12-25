@@ -42,22 +42,14 @@ pub(super) fn device_time(
 struct Card<'a> {
     title: &'a str,
     description: &'a str,
-    status: Option<TaskFilter>,
+    status: TaskFilter,
+    label: &'a str,
     subtask: bool,
     caption: String,
     device: Option<i64>,
     server: Option<i64>,
 }
 
-pub(super) fn category(task: &Task, d: &tasks_core::TaskDetails) -> Option<TaskFilter> {
-    match d.status.as_str() {
-        "CANCELLED" => None,
-        _ if task.completed => Some(TaskFilter::Done),
-        "IN-PROCESS" => Some(TaskFilter::Doing),
-        _ if task.due_date.is_some() || d.start_date.is_some() => Some(TaskFilter::Planned),
-        _ => Some(TaskFilter::Doing),
-    }
-}
 fn metadata(caption: String, percent: u8, tags: &str) -> String {
     let mut parts = vec![];
     if !caption.is_empty() {
@@ -71,7 +63,13 @@ fn metadata(caption: String, percent: u8, tags: &str) -> String {
     }
     parts.join(" · ")
 }
-pub(super) fn local(task: &Task, d: &tasks_core::TaskDetails, status: &str, light: bool) -> Button {
+pub(super) fn local(
+    task: &Task,
+    d: &tasks_core::TaskDetails,
+    status: &str,
+    label: &str,
+    light: bool,
+) -> Button {
     let date = if task.due_date.is_some() {
         filters::caption(status, "Due", task.due_date.as_deref())
     } else {
@@ -80,7 +78,8 @@ pub(super) fn local(task: &Task, d: &tasks_core::TaskDetails, status: &str, ligh
     Card {
         title: &task.title,
         description: &task.description,
-        status: category(task, d),
+        status: task.workflow_status,
+        label,
         subtask: task.parent_id.is_some() || task.parent_remote_url.is_some(),
         caption: metadata(date, d.percent, &d.tags),
         device: task.local_reminder_at,
@@ -93,8 +92,7 @@ pub(super) fn remote(
     task: &RemoteTask,
     status: &str,
     view: &RemoteView,
-    store: Option<&Store>,
-    list: Option<&str>,
+    app: &Prototype,
     id: String,
     light: bool,
 ) -> Button {
@@ -103,7 +101,8 @@ pub(super) fn remote(
     Card {
         title: todo.summary.as_deref().unwrap_or("Untitled task"),
         description: todo.description.as_deref().unwrap_or_default(),
-        status: filters::category(todo),
+        status: view.status_for(task),
+        label: app.status_name(view.status_for(task)),
         subtask: !todo.parent_uids.is_empty(),
         caption: metadata(
             filters::remote_caption(status, todo),
@@ -114,7 +113,7 @@ pub(super) fn remote(
             &todo.categories.join(", "),
         ),
         device: if active {
-            device_time(store, list, task).flatten()
+            device_time(app.store.as_ref(), app.selected_list.as_deref(), task).flatten()
         } else {
             None
         },
@@ -132,14 +131,15 @@ pub(super) fn remote(
 
 impl Card<'_> {
     fn button(self, id: String, light: bool) -> Button {
-        let (label, ink, paper) = match self.status {
-            Some(TaskFilter::Done) => ("Done", 0x146345, 0xd7f4e7),
-            Some(TaskFilter::Planned) => ("Planned", 0x5840a0, 0xeee7ff),
-            Some(_) => ("Doing", 0x15589c, 0xdceeff),
-            None => ("Cancelled", 0x495567, 0xe6eaf0),
+        let (ink, paper) = match self.status {
+            TaskFilter::Done => (0x146345, 0xd7f4e7),
+            TaskFilter::Planned => (0x5840a0, 0xeee7ff),
+            TaskFilter::Cancelled => (0x495567, 0xe6eaf0),
+            TaskFilter::Custom(_) => (0x895017, 0xffedce),
+            _ => (0x15589c, 0xdceeff),
         };
         let muted = rgb(palette(light, MUTED));
-        let done = self.status == Some(TaskFilter::Done);
+        let done = self.status == TaskFilter::Done;
         let mut content = div().flex().flex_col().gap_1().min_w_0().flex_1().child(
             div()
                 .flex()
@@ -164,7 +164,9 @@ impl Card<'_> {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .bg(rgb(if light { paper } else { ink }))
                         .text_color(rgb(if light { ink } else { paper }))
-                        .child(label),
+                        .max_w(px(165.))
+                        .truncate()
+                        .child(self.label.to_owned()),
                 ),
         );
         if !self.description.trim().is_empty() {

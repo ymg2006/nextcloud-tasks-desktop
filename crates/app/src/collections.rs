@@ -18,7 +18,7 @@ impl Collection {
             Self::Today => "Today",
             Self::Week => "Next 7 days",
             Self::All => "All open",
-            Self::Closed => "Completed",
+            Self::Closed => "Closed tasks",
         }
     }
     pub(super) fn includes(

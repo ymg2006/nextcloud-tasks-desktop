@@ -8,6 +8,8 @@ mod properties;
 mod sorting;
 use collections::Collection;
 mod filters;
+mod status_settings;
+use tasks_core::StatusDefinition;
 #[cfg(windows)]
 mod tray;
 use calendar::{Field, date_field};
@@ -190,7 +192,9 @@ struct Prototype {
     picker: Option<calendar::Picker>,
     returning_to_date: Option<Field>,
     filter: TaskFilter,
-    local_counts: [u64; 4],
+    local_counts: HashMap<TaskFilter, u64>,
+    statuses: Vec<StatusDefinition>,
+    status_editor: status_settings::StatusEditor,
     screen: Screen,
     sidebar_hidden: bool,
     store: Option<Store>,
@@ -289,7 +293,8 @@ struct SearchHit {
 #[derive(Default)]
 struct RemoteView {
     server_times: HashMap<(String, String), Option<i64>>,
-    filtered: [Vec<usize>; 4],
+    filtered: HashMap<TaskFilter, Vec<usize>>,
+    custom_statuses: HashMap<String, TaskFilter>,
     tasks: Vec<RemoteTask>,
     creation_conflicts: HashMap<String, SyncConflict>,
     unreadable: usize,
@@ -343,10 +348,6 @@ fn remote_task_details(todo: &Todo) -> String {
             .as_deref()
             .unwrap_or("Untitled task")
             .to_owned(),
-        format!(
-            "Status: {}",
-            todo.status.as_deref().unwrap_or("not specified")
-        ),
     ];
     if let Some(description) = &todo.description {
         lines.push(format!("Description: {description}"));
@@ -930,6 +931,7 @@ fn remote_view(store: &Store, list_id: &str) -> Result<RemoteView, String> {
             None => view.unreadable += 1,
         }
     }
+    view.custom_statuses = store.custom_statuses(list_id).map_err(|e| e.to_string())?;
     view.index_filters();
     Ok(view)
 }
@@ -1900,7 +1902,9 @@ impl Prototype {
                 returning_to_date: None,
                 filter: TaskFilter::All,
                 badges: Default::default(),
-                local_counts: [0; 4],
+                local_counts: HashMap::new(),
+                statuses: StatusDefinition::defaults(),
+                status_editor: Default::default(),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
                 store: Some(store),
@@ -1970,7 +1974,9 @@ impl Prototype {
                 returning_to_date: None,
                 filter: TaskFilter::All,
                 badges: Default::default(),
-                local_counts: [0; 4],
+                local_counts: HashMap::new(),
+                statuses: StatusDefinition::defaults(),
+                status_editor: Default::default(),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
                 store: None,
@@ -2037,6 +2043,12 @@ impl Prototype {
         };
         if let Some(path) = state.database_path.as_deref() {
             state.preferences = collections::Preferences::load(path)
+        }
+        if let Some(store) = &state.store {
+            match store.status_definitions() {
+                Ok(statuses) => state.statuses = statuses,
+                Err(error) => state.error = Some(format!("Could not load statuses: {error}")),
+            }
         }
         if let Some(first) = state
             .lists
@@ -3120,13 +3132,21 @@ impl Prototype {
             .task_filter_counts(list, is_remote)
             .and_then(|counts| {
                 self.local_counts = counts;
-                let slot = self.filter as usize;
+
                 if self.filter != TaskFilter::All {
                     let remote_len = self
                         .remote_views
                         .get(list)
-                        .map_or(0, |v| v.filtered[slot].len() as u64);
-                    page = page.min(counts[slot].max(remote_len).saturating_sub(1) / PAGE_SIZE);
+                        .map_or(0, |v| v.indices(self.filter).len() as u64);
+                    page = page.min(
+                        self.local_counts
+                            .get(&self.filter)
+                            .copied()
+                            .unwrap_or_default()
+                            .max(remote_len)
+                            .saturating_sub(1)
+                            / PAGE_SIZE,
+                    );
                 }
                 store.filtered_tasks_page(
                     list,
@@ -3147,7 +3167,7 @@ impl Prototype {
             }
             Err(e) => {
                 self.tasks.clear();
-                self.local_counts = [0; 4];
+                self.local_counts.clear();
                 self.selected_task = None;
                 self.has_next = false;
                 self.error = Some(format!("Could not load tasks: {e}"));
@@ -5776,11 +5796,11 @@ impl Render for Prototype {
             .as_ref()
             .and_then(|id| self.remote_views.get(id));
         let remote_has_next = remote_view.is_some_and(|view| {
-            view.filtered[self.filter as usize].len() as u64
+            view.indices(self.filter).len() as u64
                 > self.page.saturating_add(1).saturating_mul(PAGE_SIZE)
         });
         let mut rows = div()
-            .id(("task-rows", self.filter as usize))
+            .id(format!("task-rows-{:?}", self.filter))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -5823,7 +5843,7 @@ impl Render for Prototype {
             );
         } else if is_remote {
             if let Some(view) = remote_view {
-                let indices = &view.filtered[self.filter as usize];
+                let indices = view.indices(self.filter);
                 if indices.is_empty() && self.tasks.is_empty() {
                     rows = rows.child(div().text_color(rgb(palette(light, MUTED))).child(
                         if self.filter == TaskFilter::All {
@@ -5899,8 +5919,7 @@ impl Render for Prototype {
                                 &task,
                                 status,
                                 view,
-                                self.store.as_ref(),
-                                self.selected_list.as_deref(),
+                                self,
                                 format!("remote-task-{index}"),
                                 light,
                             )
@@ -5985,17 +6004,22 @@ impl Render for Prototype {
                     })),
                 )
                 .child(
-                    cards::local(&task, &data, status, light).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if !this.can_change_selection() {
-                                cx.notify();
-                                return;
-                            }
-                            this.selected_task = Some(task.clone());
-                            this.selected_remote = None;
+                    cards::local(
+                        &task,
+                        &data,
+                        status,
+                        self.status_name(task.workflow_status),
+                        light,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.can_change_selection() {
                             cx.notify();
-                        },
-                    )),
+                            return;
+                        }
+                        this.selected_task = Some(task.clone());
+                        this.selected_remote = None;
+                        cx.notify();
+                    })),
                 ),
             );
         }
@@ -6055,21 +6079,8 @@ impl Render for Prototype {
             .or_else(|| {
                 self.selected_task.as_ref().map(|task| {
                     format!(
-                        "{}\n{}\nPriority: {}\nDue: {}\nDescription: {}\nLocal reminder: {}",
+                        "{}\nPriority: {}\nDue: {}\nDescription: {}\nLocal reminder: {}",
                         task.title,
-                        match cards::category(
-                            task,
-                            &self
-                                .store
-                                .as_ref()
-                                .and_then(|store| store.task_details(&task.id).ok())
-                                .unwrap_or_default()
-                        ) {
-                            None => "Cancelled",
-                            Some(TaskFilter::Done) => "Done",
-                            Some(TaskFilter::Planned) => "Planned",
-                            _ => "Doing",
-                        },
                         task.priority,
                         task.due_date.as_deref().unwrap_or("Not set"),
                         if task.description.is_empty() {
@@ -6757,7 +6768,7 @@ impl Render for Prototype {
                     .map(|task| {
                         format!(
                             "{}; {}%",
-                            task.status.as_deref().unwrap_or("not specified"),
+                            self.status_name(filters::category(&task)),
                             task.percent_complete
                                 .as_ref()
                                 .map(|value| value.value.as_str())
@@ -7994,6 +8005,7 @@ impl Render for Prototype {
                     .border_color(rgb(if light { 0xc8d4e2 } else { 0x435268 }))
                     .bg(rgb(if light { 0xf5f8fc } else { 0x293547 }));
                 content = content
+                    .child(self.status_settings(light, cx))
                     .child(settings_page)
                     .child(
                         card()
@@ -8132,6 +8144,7 @@ fn main() {
                     Some(cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD HH:MM")));
                 let view = cx.new(|cx| {
                     prototype.editor.init(window, cx);
+                    prototype.status_editor.init(window, cx);
                     prototype.watch_date_fields(window, cx);
                     if let Some(input) = &prototype.search_input {
                         cx.subscribe_in(
@@ -8524,7 +8537,8 @@ mod tests {
                     "\"v1\"",
                     None,
                     Some("20261218T100000Z"),
-                    Some(&stale_guard)
+                    Some(&stale_guard),
+                    Some(&stale_guard.uid)
                 )
                 .is_err()
         );
@@ -9530,6 +9544,90 @@ mod tests {
     }
 
     #[test]
+    fn custom_status_counts_include_unsent_and_remote_tasks_once() {
+        use TaskFilter::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = Prototype::load(Some(dir.path().into()));
+        let store = state.store.as_mut().unwrap();
+        let account = store
+            .create_account("https://example.test/", "alice")
+            .unwrap();
+        let list = store
+            .register_discovered_lists(
+                &account,
+                &[(
+                    "https://example.test/tasks/",
+                    "Tasks",
+                    Some(true),
+                    Some(true),
+                )],
+            )
+            .unwrap()
+            .remove(0);
+        let remote=tasks_core::RemoteResource{
+            url:"https://example.test/tasks/a.ics".into(),etag:"\"v1\"".into(),
+            icalendar:b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:one\r\nSUMMARY:Remote\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n".to_vec()
+        };
+        store
+            .record_remote_inventory(&account, &list, std::slice::from_ref(&remote))
+            .unwrap();
+        store.save_status(None, "Waiting").unwrap();
+        let custom = store.status_definitions().unwrap().last().unwrap().filter;
+        store.set_custom_status(&list, "one", custom).unwrap();
+        let draft = store.create_task(&list, "Draft").unwrap();
+        let details = store.task_details(&draft).unwrap();
+        store
+            .set_local_task_status(&draft, &details, custom)
+            .unwrap();
+        state.lists = store.lists(&account).unwrap();
+        state.selected_list = Some(list.clone());
+        state
+            .remote_views
+            .insert(list.clone(), remote_view(store, &list).unwrap());
+        state.reload_statuses();
+        state.change_filter(custom);
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(state.tasks[0].workflow_status, custom);
+        let view = &state.remote_views[&list];
+        assert_eq!(view.indices(custom), [0]);
+        assert_eq!(state.filter_count(Some(view), All), 2);
+        assert_eq!(state.filter_count(Some(view), custom), 2);
+        assert_eq!(state.filter_count(Some(view), Planned), 0);
+        state
+            .store
+            .as_mut()
+            .unwrap()
+            .save_status(Some(custom), "Blocked")
+            .unwrap();
+        state.reload_statuses();
+        assert_eq!(state.status_name(custom), "Blocked");
+        assert_eq!(state.filter, custom);
+        let store = state.store.as_mut().unwrap();
+        tasks_sync::queue_remote_completion(
+            store,
+            &account,
+            &list,
+            &remote.url,
+            &remote.etag,
+            None,
+            Some(chrono::Utc::now()),
+        )
+        .unwrap();
+        let view = remote_view(store, &list).unwrap();
+        assert_eq!(view.indices(Done), [0]);
+        assert!(view.indices(custom).is_empty());
+        assert!(!store.custom_statuses(&list).unwrap().contains_key("one"));
+        state.remote_views.insert(list.clone(), view);
+        store.remove_status(custom).unwrap();
+        state.reload_statuses();
+        assert_eq!(state.filter, All);
+        let view = &state.remote_views[&list];
+        assert_eq!(state.filter_count(Some(view), Planned), 1);
+        assert_eq!(state.filter_count(Some(view), Done), 1);
+        assert_eq!(state.filter_count(Some(view), custom), 0);
+    }
+
+    #[test]
     fn remote_view_preserves_priority_draft_if_resource_disappears() {
         let mut store = Store::in_memory().unwrap();
         let account = store
@@ -9617,8 +9715,8 @@ mod tests {
         let view = remote_view(&store, &list).unwrap();
         assert_eq!(view.tasks[0].todo.summary.as_deref(), Some("Local draft"));
         assert_eq!(view.tasks[0].todo.status.as_deref(), Some("COMPLETED"));
-        assert_eq!(view.filtered[TaskFilter::Done as usize], [0]);
-        assert!(view.filtered[TaskFilter::Doing as usize].is_empty());
+        assert_eq!(view.indices(TaskFilter::Done), [0]);
+        assert!(view.indices(TaskFilter::Doing).is_empty());
         assert!(!view.tasks[0].unavailable);
         store.record_remote_inventory(&account, &list, &[]).unwrap();
         let view = remote_view(&store, &list).unwrap();
@@ -9867,7 +9965,9 @@ mod tests {
             returning_to_date: None,
             filter: TaskFilter::All,
             badges: Default::default(),
-            local_counts: [0; 4],
+            local_counts: HashMap::new(),
+            statuses: StatusDefinition::defaults(),
+            status_editor: Default::default(),
             screen: Screen::Tasks,
             sidebar_hidden: false,
             store: Some(store),
@@ -9949,14 +10049,23 @@ mod tests {
         state.toggle_selected_completion();
         assert!(!state.selected_task.as_ref().unwrap().completed);
         assert_eq!(state.pending, 35);
-        state.change_filter(TaskFilter::Doing);
+        state.change_filter(TaskFilter::Planned);
         assert_eq!(state.page, 0);
-        assert_eq!(state.local_counts, [32, 32, 0, 0]);
+        assert_eq!(state.local_counts[&TaskFilter::All], 32);
+        assert_eq!(state.local_counts[&TaskFilter::Planned], 32);
+        assert_eq!(
+            state
+                .local_counts
+                .get(&TaskFilter::Doing)
+                .copied()
+                .unwrap_or_default(),
+            0
+        );
         state.load_page(1);
         state.selected_task = Some(state.tasks[0].clone());
         state.editing_due = true;
         state.change_filter(TaskFilter::Done);
-        assert_eq!(state.filter, TaskFilter::Doing);
+        assert_eq!(state.filter, TaskFilter::Planned);
         assert_eq!(state.page, 1);
         state.editing_due = false;
         state.change_filter(TaskFilter::Done);

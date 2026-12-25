@@ -165,6 +165,11 @@ mod tests {
 
     fn task(title: &str, due: Option<&str>, priority: u8, completed: bool) -> Task {
         Task {
+            workflow_status: if completed {
+                tasks_core::TaskFilter::Done
+            } else {
+                tasks_core::TaskFilter::Planned
+            },
             id: title.into(),
             list_id: "list".into(),
             title: title.into(),

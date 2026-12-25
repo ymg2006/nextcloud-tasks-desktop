@@ -19,6 +19,8 @@ pub enum Error {
     NotFound,
     #[error("database schema version {0} is newer than this application supports")]
     NewerSchema(i64),
+    #[error("Enter a unique status name of up to 32 characters.")]
+    InvalidStatusName,
     #[error("invalid remote resource")]
     InvalidRemoteResource,
     #[error("the server returned different bytes for the same resource ETag")]
@@ -41,17 +43,77 @@ pub enum Error {
     DuplicateAccount,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TaskFilter {
     #[default]
     All,
     Doing,
     Planned,
     Done,
+    Cancelled,
+    Custom(i64),
 }
-
+impl TaskFilter {
+    pub fn from_status(s: &str) -> Self {
+        match s.to_ascii_uppercase().as_str() {
+            "COMPLETED" => Self::Done,
+            "IN-PROCESS" => Self::Doing,
+            "CANCELLED" => Self::Cancelled,
+            _ => Self::Planned,
+        }
+    }
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Done => "COMPLETED",
+            Self::Doing => "IN-PROCESS",
+            Self::Cancelled => "CANCELLED",
+            _ => "NEEDS-ACTION",
+        }
+    }
+    fn id(self) -> i64 {
+        match self {
+            Self::All => 0,
+            Self::Planned => 1,
+            Self::Doing => 2,
+            Self::Done => 3,
+            Self::Cancelled => 4,
+            Self::Custom(id) => id,
+        }
+    }
+    fn from_id(id: i64) -> Self {
+        match id {
+            1 => Self::Planned,
+            2 => Self::Doing,
+            3 => Self::Done,
+            4 => Self::Cancelled,
+            _ => Self::Custom(id),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusDefinition {
+    pub filter: TaskFilter,
+    pub name: String,
+}
+impl StatusDefinition {
+    pub fn defaults() -> Vec<Self> {
+        [
+            (TaskFilter::Planned, "Planned"),
+            (TaskFilter::Doing, "Doing"),
+            (TaskFilter::Done, "Done"),
+            (TaskFilter::Cancelled, "Cancelled"),
+        ]
+        .into_iter()
+        .map(|(filter, name)| Self {
+            filter,
+            name: name.into(),
+        })
+        .collect()
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
+    pub workflow_status: TaskFilter,
     pub id: String,
     pub list_id: String,
     pub title: String,
@@ -282,7 +344,7 @@ impl Store {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 31 {
+        if version > 32 {
             return Err(Error::NewerSchema(version));
         }
         if version == 0 {
@@ -469,6 +531,12 @@ impl Store {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("migration_31.sql"))?;
             tx.pragma_update(None, "user_version", 31)?;
+            tx.commit()?;
+        }
+        if version < 32 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("migration_32.sql"))?;
+            tx.pragma_update(None, "user_version", 32)?;
             tx.commit()?;
         }
         Ok(Self { db })
@@ -1156,6 +1224,7 @@ impl Store {
             expected_revision,
             completed_at,
             None,
+            None,
         )
     }
 
@@ -1169,6 +1238,7 @@ impl Store {
         expected_revision: Option<i64>,
         completed_at: Option<&str>,
         reminder: Option<&ReminderGuard>,
+        uid: Option<&str>,
     ) -> Result<i64, Error> {
         if completed_at.is_some_and(|value| {
             let b = value.as_bytes();
@@ -1220,6 +1290,12 @@ impl Store {
             }
             None => return Err(Error::StaleTask),
         };
+        if let Some(uid) = uid {
+            tx.execute(
+                "DELETE FROM custom_task_status WHERE account_id=?1 AND uid=?2",
+                params![account_id, uid],
+            )?;
+        }
         tx.commit()?;
         Ok(revision)
     }
@@ -2108,6 +2184,16 @@ impl Store {
         expected: &TaskDetails,
         details: &TaskDetails,
     ) -> Result<(), Error> {
+        self.set_local_task_details_inner(id, expected, details, None)
+    }
+
+    fn set_local_task_details_inner(
+        &mut self,
+        id: &str,
+        expected: &TaskDetails,
+        details: &TaskDetails,
+        workflow: Option<TaskFilter>,
+    ) -> Result<(), Error> {
         if let Some(date) = &details.start_date {
             let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
                 .map_err(|_| Error::InvalidRemoteResource)?;
@@ -2142,6 +2228,19 @@ impl Store {
             return Err(Error::InvalidRemoteResource);
         }
         let (account,list,local,completed): (String,String,bool,bool) = tx.query_row("SELECT l.account_id,t.list_id,l.remote_url IS NULL,t.completed FROM tasks t JOIN task_lists l ON l.id=t.list_id WHERE t.id=?1 AND t.deleted=0 AND t.remote_url IS NULL", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or(Error::NotFound)?;
+        // A change between custom labels on the same underlying state is
+        // device-only. Keep any existing upload snapshot and queue entry intact.
+        if let Some(filter) = workflow
+            && expected == details
+        {
+            let uid: String =
+                tx.query_row("SELECT ical_uid FROM tasks WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })?;
+            write_status_assignment(&tx, &account, &uid, filter)?;
+            tx.commit()?;
+            return Ok(());
+        }
         let operation: Option<String> = if local {
             None
         } else {
@@ -2185,14 +2284,22 @@ impl Store {
         } else {
             tx.execute("INSERT INTO mutation_queue(id,account_id,entity_id,kind,base_etag,payload,state) SELECT ?1,?2,id,'update_task',etag,json_object('id',id,'list_id',list_id,'uid',ical_uid,'title',title,'completed',json(CASE WHEN completed THEN 'true' ELSE 'false' END),'priority',priority,'due_date',due_date,'recurrence_rule',recurrence_rule,'description',description),'pending' FROM tasks WHERE id=?3", params![Uuid::new_v4().to_string(),account,id])?;
         }
+        if let Some(filter) = workflow {
+            let uid: String =
+                tx.query_row("SELECT ical_uid FROM tasks WHERE id=?1", [id], |r| r.get(0))?;
+            write_status_assignment(&tx, &account, &uid, filter)?;
+        } else if details.status != expected.status || details.percent != expected.percent {
+            tx.execute("DELETE FROM custom_task_status WHERE account_id=?1 AND uid=(SELECT ical_uid FROM tasks WHERE id=?2)",params![account,id])?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn tasks(&self, list_id: &str) -> Result<Vec<Task>, Error> {
-        let mut statement = self.db.prepare("SELECT id,list_id,title,completed,priority,due_date,description,parent_id,parent_remote_url,(SELECT fire_at FROM local_reminders WHERE task_id=tasks.id),recurrence_rule FROM tasks WHERE list_id=?1 AND deleted=0 ORDER BY rowid")?;
+        let mut statement = self.db.prepare("SELECT id,list_id,title,completed,priority,due_date,description,parent_id,parent_remote_url,(SELECT fire_at FROM local_reminders WHERE task_id=tasks.id),recurrence_rule,(SELECT status_id FROM task_workflow WHERE task_id=tasks.id) FROM tasks WHERE list_id=?1 AND deleted=0 ORDER BY rowid")?;
         let rows = statement.query_map([list_id], |r| {
             Ok(Task {
+                workflow_status: TaskFilter::from_id(r.get(11)?),
                 id: r.get(0)?,
                 list_id: r.get(1)?,
                 title: r.get(2)?,
@@ -2298,20 +2405,166 @@ impl Store {
         Ok(())
     }
 
-    /// Keep the same scope as filtered_tasks_page, including pending uploads.
-    pub fn task_filter_counts(&self, list_id: &str, unuploaded: bool) -> Result<[u64; 4], Error> {
-        Ok(self.db.query_row(
-            "SELECT count(*),
-                count(*) FILTER (WHERE completed=0 AND (EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND d.status='IN-PROCESS') OR (due_date IS NULL AND NOT EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND (d.start_date IS NOT NULL OR d.status='CANCELLED'))))),
-                count(*) FILTER (WHERE completed=0 AND NOT EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND d.status IN ('IN-PROCESS','CANCELLED')) AND (due_date IS NOT NULL OR EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND d.start_date IS NOT NULL))),
-                count(*) FILTER (WHERE completed=1)
-             FROM tasks WHERE list_id=?1 AND deleted=0 AND (?2=0 OR remote_url IS NULL)",
-            params![list_id, unuploaded],
-            |r| {
-                let counts: [i64; 4] = [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?];
-                Ok(counts.map(|count| count as u64))
-            },
-        )?)
+    pub fn status_definitions(&self) -> Result<Vec<StatusDefinition>, Error> {
+        let mut st = self
+            .db
+            .prepare("SELECT id,name FROM status_definitions ORDER BY position,id")?;
+        Ok(st
+            .query_map([], |r| {
+                Ok(StatusDefinition {
+                    filter: TaskFilter::from_id(r.get(0)?),
+                    name: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+    pub fn save_status(&mut self, filter: Option<TaskFilter>, name: &str) -> Result<(), Error> {
+        let name = name.trim();
+        if matches!(filter, Some(TaskFilter::All | TaskFilter::Custom(..=4)))
+            || name.is_empty()
+            || name.chars().count() > 32
+            || name.chars().any(char::is_control)
+            || name.eq_ignore_ascii_case("all")
+        {
+            return Err(Error::InvalidStatusName);
+        }
+        if self
+            .status_definitions()?
+            .iter()
+            .any(|d| Some(d.filter) != filter && d.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(Error::InvalidStatusName);
+        }
+        match filter {
+            None => {
+                self.db.execute("INSERT INTO status_definitions(name,position) VALUES (?1,(SELECT COALESCE(MAX(position),0)+1 FROM status_definitions))",[name])?;
+            }
+            Some(f) => {
+                if self.db.execute(
+                    "UPDATE status_definitions SET name=?1 WHERE id=?2",
+                    params![name, f.id()],
+                )? == 0
+                {
+                    return Err(Error::NotFound);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn move_status(&mut self, filter: TaskFilter, up: bool) -> Result<(), Error> {
+        let mut defs = self.status_definitions()?;
+        let i = defs
+            .iter()
+            .position(|d| d.filter == filter)
+            .ok_or(Error::NotFound)?;
+        let other = if up {
+            i.checked_sub(1)
+        } else {
+            (i + 1 < defs.len()).then_some(i + 1)
+        };
+        if let Some(other) = other {
+            defs.swap(i, other);
+            let tx = self.db.transaction()?;
+            for (position, definition) in defs.iter().enumerate() {
+                tx.execute(
+                    "UPDATE status_definitions SET position=?1 WHERE id=?2",
+                    params![position as i64, definition.filter.id()],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+    pub fn remove_status(&mut self, filter: TaskFilter) -> Result<(), Error> {
+        let TaskFilter::Custom(id @ 5..) = filter else {
+            return Err(Error::InvalidStatusName);
+        };
+        // ON DELETE CASCADE removes only assignments for this custom status.
+        if self
+            .db
+            .execute("DELETE FROM status_definitions WHERE id=?1", [id])?
+            == 0
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+    pub fn custom_statuses(
+        &self,
+        list_id: &str,
+    ) -> Result<std::collections::HashMap<String, TaskFilter>, Error> {
+        let mut st=self.db.prepare("SELECT c.uid,c.status_id FROM custom_task_status c JOIN task_lists l ON l.account_id=c.account_id WHERE l.id=?1")?;
+        Ok(st
+            .query_map([list_id], |r| {
+                Ok((r.get(0)?, TaskFilter::from_id(r.get(1)?)))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+    pub fn set_custom_status(
+        &mut self,
+        list_id: &str,
+        uid: &str,
+        filter: TaskFilter,
+    ) -> Result<(), Error> {
+        let account: String = self
+            .db
+            .query_row(
+                "SELECT account_id FROM task_lists WHERE id=?1",
+                [list_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        write_status_assignment(&self.db, &account, uid, filter)
+    }
+
+    pub fn task_status(&self, id: &str) -> Result<TaskFilter, Error> {
+        let id = self
+            .db
+            .query_row(
+                "SELECT status_id FROM task_workflow WHERE task_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        Ok(TaskFilter::from_id(id))
+    }
+    pub fn set_local_task_status(
+        &mut self,
+        id: &str,
+        expected: &TaskDetails,
+        filter: TaskFilter,
+    ) -> Result<(), Error> {
+        if filter == TaskFilter::All {
+            return Err(Error::InvalidStatusName);
+        }
+        let mut details = expected.clone();
+        details.status = filter.wire().into();
+        details.percent = match filter {
+            TaskFilter::Done => 100,
+            TaskFilter::Doing => details.percent.clamp(1, 99),
+            _ => 0,
+        };
+        self.set_local_task_details_inner(id, expected, &details, Some(filter))
+    }
+
+    pub fn task_filter_counts(
+        &self,
+        list_id: &str,
+        unuploaded: bool,
+    ) -> Result<std::collections::HashMap<TaskFilter, u64>, Error> {
+        let mut counts = std::collections::HashMap::new();
+        let mut st=self.db.prepare("SELECT w.status_id,count(*) FROM tasks t JOIN task_workflow w ON w.task_id=t.id WHERE t.list_id=?1 AND t.deleted=0 AND (?2=0 OR t.remote_url IS NULL) GROUP BY w.status_id")?;
+        let rows = st.query_map(params![list_id, unuploaded], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        for row in rows {
+            let (id, count) = row?;
+            *counts.entry(TaskFilter::All).or_insert(0) += count;
+            counts.insert(TaskFilter::from_id(id), count);
+        }
+        Ok(counts)
     }
 
     pub fn filtered_tasks_page(
@@ -2325,25 +2578,18 @@ impl Store {
         if limit == 0 || limit > 100 || offset > i64::MAX as u64 {
             return Err(Error::InvalidPage);
         }
-        let condition = match filter {
-            TaskFilter::All => "1",
-            TaskFilter::Doing => {
-                "completed=0 AND (EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND d.status='IN-PROCESS') OR (due_date IS NULL AND NOT EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND (d.start_date IS NOT NULL OR d.status='CANCELLED'))))"
-            }
-            TaskFilter::Planned => {
-                "completed=0 AND NOT EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND d.status IN ('IN-PROCESS','CANCELLED')) AND (due_date IS NOT NULL OR EXISTS(SELECT 1 FROM task_details d WHERE d.task_id=tasks.id AND d.start_date IS NOT NULL))"
-            }
-            TaskFilter::Done => "completed=1",
-        };
-        let mut statement = self.db.prepare_cached(&format!(
-            "SELECT id,list_id,title,completed,priority,due_date,description,parent_id,parent_remote_url,
-                (SELECT fire_at FROM local_reminders WHERE task_id=tasks.id),recurrence_rule
-             FROM tasks WHERE list_id=?1 AND deleted=0 AND (?4=0 OR remote_url IS NULL)
-             AND ({condition}) ORDER BY rowid LIMIT ?2 OFFSET ?3"
-        ))?;
-        let rows =
-            statement.query_map(params![list_id, limit, offset as i64, unuploaded], |r| {
+        let mut statement = self.db.prepare_cached(
+            "SELECT t.id,t.list_id,t.title,t.completed,t.priority,t.due_date,t.description,t.parent_id,t.parent_remote_url,
+                (SELECT fire_at FROM local_reminders WHERE task_id=t.id),t.recurrence_rule,w.status_id
+             FROM tasks t JOIN task_workflow w ON w.task_id=t.id
+             WHERE t.list_id=?1 AND t.deleted=0 AND (?4=0 OR t.remote_url IS NULL)
+             AND (?5=0 OR w.status_id=?5) ORDER BY t.rowid LIMIT ?2 OFFSET ?3"
+        )?;
+        let rows = statement.query_map(
+            params![list_id, limit, offset as i64, unuploaded, filter.id()],
+            |r| {
                 Ok(Task {
+                    workflow_status: TaskFilter::from_id(r.get(11)?),
                     id: r.get(0)?,
                     list_id: r.get(1)?,
                     title: r.get(2)?,
@@ -2356,7 +2602,8 @@ impl Store {
                     local_reminder_at: r.get(9)?,
                     recurrence_rule: r.get(10)?,
                 })
-            })?;
+            },
+        )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -4013,6 +4260,36 @@ fn ensure_account_removable(db: &Connection, account_id: &str) -> Result<(), Err
     let unsafe_to_remove: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM mutation_queue WHERE account_id=?1 AND state<>'acknowledged' UNION ALL SELECT 1 FROM task_lists WHERE account_id=?1 AND remote_url IS NULL UNION ALL SELECT 1 FROM tasks t JOIN task_lists l ON l.id=t.list_id WHERE l.account_id=?1 AND t.remote_url IS NULL AND t.deleted=0 UNION ALL SELECT 1 FROM local_reminders r JOIN tasks t ON t.id=r.task_id JOIN task_lists l ON l.id=t.list_id WHERE l.account_id=?1 UNION ALL SELECT 1 FROM remote_local_reminders r JOIN task_lists l ON l.id=r.list_id WHERE l.account_id=?1 UNION ALL SELECT 1 FROM remote_summary_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_description_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_completion_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_priority_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_due_date_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_deletion_drafts WHERE account_id=?1)", [account_id], |r| r.get(0))?;
     if unsafe_to_remove {
         return Err(Error::AccountHasLocalChanges);
+    }
+    Ok(())
+}
+
+fn write_status_assignment(
+    db: &Connection,
+    account: &str,
+    uid: &str,
+    filter: TaskFilter,
+) -> Result<(), Error> {
+    if filter == TaskFilter::All {
+        return Err(Error::InvalidStatusName);
+    }
+    if let TaskFilter::Custom(id) = filter {
+        if id <= 4 {
+            return Err(Error::InvalidStatusName);
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM status_definitions WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::NotFound);
+        }
+        db.execute("INSERT INTO custom_task_status(account_id,uid,status_id) VALUES (?1,?2,?3) ON CONFLICT(account_id,uid) DO UPDATE SET status_id=excluded.status_id",params![account,uid,id])?;
+    } else {
+        db.execute(
+            "DELETE FROM custom_task_status WHERE account_id=?1 AND uid=?2",
+            params![account, uid],
+        )?;
     }
     Ok(())
 }

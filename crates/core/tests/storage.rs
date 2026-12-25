@@ -1,4 +1,7 @@
-use tasks_core::{Error, RemoteResource, Store};
+use tasks_core::{Error, RemoteResource, Store, TaskFilter};
+fn counts(values: &[(TaskFilter, u64)]) -> std::collections::HashMap<TaskFilter, u64> {
+    values.iter().copied().collect()
+}
 
 #[test]
 fn task_filters_count_and_page_the_entire_list_before_limiting_rows() {
@@ -26,7 +29,7 @@ fn task_filters_count_and_page_the_entire_list_before_limiting_rows() {
     for unuploaded in [false, true] {
         assert_eq!(
             store.task_filter_counts(&list, unuploaded).unwrap(),
-            [34, 32, 1, 1]
+            counts(&[(All, 34), (Planned, 33), (Done, 1)])
         );
         let page = |filter, offset| {
             store
@@ -34,8 +37,9 @@ fn task_filters_count_and_page_the_entire_list_before_limiting_rows() {
                 .unwrap()
         };
         assert_eq!(page(All, 0).len(), 30);
-        assert_eq!(page(Doing, 30).len(), 2);
-        assert_eq!(page(Planned, 0)[0].id, scheduled);
+        assert_eq!(page(Planned, 30).len(), 3);
+        assert_eq!(page(Planned, 30)[2].id, scheduled);
+        assert!(page(Doing, 0).is_empty());
         assert_eq!(page(Done, 0)[0].id, finished);
     }
     store
@@ -43,7 +47,7 @@ fn task_filters_count_and_page_the_entire_list_before_limiting_rows() {
         .unwrap();
     assert_eq!(
         store.task_filter_counts(&list, false).unwrap(),
-        [34, 32, 2, 0]
+        counts(&[(All, 34), (Planned, 34)])
     );
 }
 
@@ -2452,7 +2456,7 @@ fn local_details_survive_restart_and_guard_cycles_and_sync() {
         );
         assert_eq!(
             store.task_filter_counts(&list, false).unwrap(),
-            [2, 1, 1, 0]
+            counts(&[(TaskFilter::All, 2), (TaskFilter::Planned, 2)])
         );
     }
     let store = Store::open(&path).unwrap();
@@ -2542,7 +2546,7 @@ fn start_and_due_stay_ordered_and_status_matches_quick_filters() {
         .unwrap();
     assert_eq!(
         store.task_filter_counts(&list, false).unwrap(),
-        [1, 0, 1, 0]
+        counts(&[(TaskFilter::All, 1), (TaskFilter::Planned, 1)])
     );
     assert!(
         store
@@ -2567,7 +2571,7 @@ fn start_and_due_stay_ordered_and_status_matches_quick_filters() {
         .unwrap();
     assert_eq!(
         store.task_filter_counts(&list, false).unwrap(),
-        [1, 1, 0, 0]
+        counts(&[(TaskFilter::All, 1), (TaskFilter::Doing, 1)])
     );
     let mut cancelled = changed.clone();
     cancelled.status = "CANCELLED".into();
@@ -2577,6 +2581,95 @@ fn start_and_due_stay_ordered_and_status_matches_quick_filters() {
         .unwrap();
     assert_eq!(
         store.task_filter_counts(&list, false).unwrap(),
-        [1, 0, 0, 0]
+        counts(&[(TaskFilter::All, 1), (TaskFilter::Cancelled, 1)])
     );
+}
+#[test]
+fn custom_status_survives_reload_counts_and_removal() {
+    use tasks_core::TaskFilter::*;
+    let path = std::env::temp_dir().join(format!("workflow-{}.db", uuid::Uuid::new_v4()));
+    let (list, task, custom);
+    {
+        let mut store = Store::open(&path).unwrap();
+        let account = store
+            .create_account("https://example.test/", "alice")
+            .unwrap();
+        list = store.create_list(&account, "Work").unwrap();
+        task = store.create_task(&list, "Prepare").unwrap();
+        store.save_status(None, "Waiting").unwrap();
+        custom = store.status_definitions().unwrap().last().unwrap().filter;
+        assert!(store.save_status(None, " waiting ").is_err());
+        assert!(store.save_status(None, "ALL").is_err());
+        let before = store.task_details(&task).unwrap();
+        let pending = store.pending_count().unwrap();
+        store.set_local_task_status(&task, &before, custom).unwrap();
+        assert_eq!(store.pending_count().unwrap(), pending);
+        assert_eq!(store.task_status(&task).unwrap(), custom);
+        assert_eq!(
+            store.task_filter_counts(&list, false).unwrap(),
+            counts(&[(All, 1), (custom, 1)])
+        );
+        assert_eq!(
+            store
+                .filtered_tasks_page(&list, 30, 0, false, custom)
+                .unwrap()[0]
+                .workflow_status,
+            custom
+        );
+        store.save_status(Some(custom), "Blocked").unwrap();
+        store.move_status(custom, true).unwrap();
+        assert_eq!(store.status_definitions().unwrap()[3].filter, custom);
+        assert!(store.remove_status(Custom(1)).is_err());
+        assert!(store.save_status(Some(Custom(3)), "Spoofed").is_err());
+        assert!(store.save_status(Some(Planned), "Blocked").is_err());
+        assert!(store.save_status(None, "  ").is_err());
+        assert!(store.remove_status(Planned).is_err());
+    }
+    {
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.task_status(&task).unwrap(), custom);
+        assert_eq!(store.status_definitions().unwrap()[3].name, "Blocked");
+        store.remove_status(custom).unwrap();
+        assert_eq!(store.task_status(&task).unwrap(), Planned);
+        assert_eq!(
+            store.task_filter_counts(&list, false).unwrap(),
+            counts(&[(All, 1), (Planned, 1)])
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn status_partitions_follow_completion_and_preserve_unrelated_edits() {
+    use tasks_core::{StatusDefinition, TaskFilter::*};
+    let mut store = Store::in_memory().unwrap();
+    assert_eq!(
+        store.status_definitions().unwrap(),
+        StatusDefinition::defaults()
+    );
+    let account = store
+        .create_account("https://example.test/", "alice")
+        .unwrap();
+    let list = store.create_list(&account, "Tasks").unwrap();
+    let id = store.create_local_task(&list, "One task").unwrap();
+    store.save_status(None, "Review").unwrap();
+    let custom = store.status_definitions().unwrap()[4].filter;
+    for status in [Doing, Done, Cancelled, Planned, custom] {
+        let before = store.task_details(&id).unwrap();
+        store.set_local_task_status(&id, &before, status).unwrap();
+        let counts_now = store.task_filter_counts(&list, false).unwrap();
+        assert_eq!(counts_now, counts(&[(All, 1), (status, 1)]));
+        assert_eq!(store.tasks(&list).unwrap()[0].workflow_status, status);
+        assert_eq!(store.task_details(&id).unwrap().status, status.wire());
+    }
+    let before = store.task_details(&id).unwrap();
+    let mut updated = before.clone();
+    updated.location = "Office".into();
+    store
+        .set_local_task_details(&id, &before, &updated)
+        .unwrap();
+    assert_eq!(store.task_status(&id).unwrap(), custom);
+    store.set_local_task_completion(&id, false, true).unwrap();
+    store.set_local_task_completion(&id, true, false).unwrap();
+    assert_eq!(store.task_status(&id).unwrap(), Planned);
 }

@@ -107,6 +107,6 @@ jobs:
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Nextcloud Tasks Desktop $GITHUB_REF_NAME" \
+            --title "NextTasks $GITHUB_REF_NAME" \
             --notes "Installers for Windows x64, Debian or Ubuntu amd64, and macOS (ARM64 for Apple silicon, X64 for Intel). The installers are unsigned and the macOS apps are not notarized." \
             "${files[@]}" SHA256SUMS

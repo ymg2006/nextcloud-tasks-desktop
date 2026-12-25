@@ -166,6 +166,7 @@ fn from_todo(t: &Todo) -> TaskDetails {
 pub(super) enum Action {
     Edit(TaskEdit),
     Move(TaskList),
+    Status(TaskFilter),
 }
 impl Prototype {
     pub(super) fn properties(&self, light: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -177,16 +178,34 @@ impl Prototype {
         {
             return panel;
         }
+        let current_status = if let Some(task) = &self.selected_remote {
+            self.selected_list
+                .as_ref()
+                .and_then(|list| self.remote_views.get(list))
+                .map_or_else(
+                    || filters::category(&task.todo),
+                    |view| view.status_for(task),
+                )
+        } else if let Some(task) = &self.selected_task {
+            task.workflow_status
+        } else {
+            return panel;
+        };
+        let readonly = || {
+            div()
+                .text_sm()
+                .child(format!("Status: {}", self.status_name(current_status)))
+        };
         let (target, d) = if let Some(t) = &self.selected_remote {
             let Some(target) = Target::remote(t) else {
-                return panel;
+                return panel.child(readonly());
             };
             if !self
                 .lists
                 .iter()
                 .any(|l| Some(&l.id) == self.selected_list.as_ref() && l.writable == Some(true))
             {
-                return panel;
+                return panel.child(readonly());
             }
             (target, from_todo(&t.todo))
         } else if let Some(task) = &self.selected_task
@@ -200,12 +219,12 @@ impl Prototype {
             };
             (target.clone(), data.clone())
         } else {
-            return panel;
+            return panel.child(readonly());
         };
         if self.editor.saving {
             return panel.child("Saving changes…");
         }
-        if let Some((key, _)) = &self.editor.editing {
+        if let Some((key, edit_target)) = &self.editor.editing {
             let key = *key;
             let Some(input) = self.editor.input(key) else {
                 return panel;
@@ -214,13 +233,26 @@ impl Prototype {
             if key == Property::Tags {
                 panel = panel.child(div().text_xs().child("Separate tags with commas"))
             }
+            if key == Property::Status {
+                for definition in &self.statuses {
+                    let filter = definition.filter;
+                    let target = edit_target.clone();
+                    panel = panel.child(
+                        page_button(
+                            format!("set-status-{filter:?}"),
+                            light,
+                            ButtonStyle::Secondary,
+                        )
+                        .selected(filter == current_status)
+                        .child(definition.name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_action(target.clone(), Action::Status(filter), cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+            }
             let options: &[(&str, &str)] = match key {
-                Property::Status => &[
-                    ("Not started", "NEEDS-ACTION"),
-                    ("In progress", "IN-PROCESS"),
-                    ("Completed", "COMPLETED"),
-                    ("Cancelled", "CANCELLED"),
-                ],
                 Property::Class => &[
                     ("Public", "PUBLIC"),
                     ("Private", "PRIVATE"),
@@ -235,7 +267,7 @@ impl Prototype {
                         .on_click(cx.listener(move |this, _, _, cx| this.save_property(value, cx))),
                 );
             }
-            if options.is_empty() {
+            if options.is_empty() && key != Property::Status {
                 panel = panel.child(text_field(&input, light, cx)).child(
                     page_button("property-save", light, ButtonStyle::Primary)
                         .child("Save")
@@ -253,6 +285,39 @@ impl Prototype {
                         this.error = None;
                         cx.notify()
                     })),
+            );
+        }
+        let status_target = target.clone();
+        let pending_completion = self
+            .selected_remote
+            .as_ref()
+            .is_some_and(|t| t.completion_revision.is_some() || t.completion_conflict.is_some());
+        panel = panel.child(
+            action_button("edit-task-status")
+                .disabled(pending_completion)
+                .text_sm()
+                .gap_2()
+                .child("Status")
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(palette(light, ACCENT)))
+                        .child(self.status_name(current_status).to_owned()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.can_change_selection() {
+                        this.editor.editing = Some((Property::Status, status_target.clone()));
+                    }
+                    cx.notify();
+                })),
+        );
+        if pending_completion {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette(light, MUTED)))
+                    .child("Sync or resolve the pending completion before changing status."),
             );
         }
         panel = panel.child(
@@ -280,7 +345,6 @@ impl Prototype {
         }
         for key in [
             Property::Start,
-            Property::Status,
             Property::Progress,
             Property::Location,
             Property::Tags,
@@ -367,14 +431,24 @@ impl Prototype {
             return;
         };
         if let Target::Local(id, expected) = target {
-            let Action::Edit(edit) = action else {
-                self.error = Some("Sync this task before moving it to another list.".into());
-                return;
-            };
-            let next = local_edit(expected.clone(), edit);
             if let Some(store) = &mut self.store {
-                match store.set_local_task_details(&id, &expected, &next) {
+                let result = match action {
+                    Action::Status(filter) => store.set_local_task_status(&id, &expected, filter),
+                    Action::Edit(edit) => {
+                        let next = local_edit(expected.clone(), edit);
+                        store.set_local_task_details(&id, &expected, &next)
+                    }
+                    Action::Move(_) => {
+                        self.error =
+                            Some("Sync this task before moving it to another list.".into());
+                        return;
+                    }
+                };
+                match result {
                     Ok(()) => {
+                        if let Ok(pending) = store.pending_count() {
+                            self.pending = pending;
+                        }
                         self.editor.editing = None;
                         let selection = self.selected_task.as_ref().map(|t| t.id.clone());
                         self.load_page(self.page);
@@ -394,6 +468,48 @@ impl Prototype {
         };
         if !self.sync_loading.is_empty() || !self.remote_loading.is_empty() {
             self.error = Some("Wait for synchronization to finish, then save again.".into());
+            return;
+        }
+        if matches!(
+            action,
+            Action::Status(_) | Action::Edit(TaskEdit::Percent(_))
+        ) && self.selected_remote.as_ref().is_none_or(|t| {
+            t.url != url
+                || t.etag != etag
+                || t.completion_revision.is_some()
+                || t.completion_conflict.is_some()
+        }) {
+            self.error = Some("Sync or reopen this task before changing its status.".into());
+            return;
+        }
+        let custom = match action {
+            Action::Status(filter) => self.selected_remote.as_ref().map(|task| {
+                (
+                    task.todo.uid.clone(),
+                    filter,
+                    task.todo.status.as_deref().unwrap_or("NEEDS-ACTION") == filter.wire(),
+                )
+            }),
+            Action::Edit(TaskEdit::Percent(_)) => self
+                .selected_remote
+                .as_ref()
+                .map(|task| (task.todo.uid.clone(), TaskFilter::Planned, false)),
+            _ => None,
+        };
+        if let Some((uid, filter, true)) = &custom {
+            let result = self
+                .store
+                .as_mut()
+                .map(|store| store.set_custom_status(&list.id, uid, *filter));
+            match result {
+                Some(Ok(())) => {
+                    self.editor.editing = None;
+                    self.reload_statuses();
+                }
+                Some(Err(e)) => self.error = Some(format!("Could not save status: {e}")),
+                None => self.error = Some("Local database is unavailable.".into()),
+            }
+            cx.notify();
             return;
         }
         let (Some(path), Some(lease)) = (self.database_path.clone(), self.data_lock.clone()) else {
@@ -429,6 +545,18 @@ impl Prototype {
                         false,
                         password,
                     ),
+                    Action::Status(filter) => tasks_sync::edit_remote_task(
+                        &mut store,
+                        tasks_sync::ObservedTask {
+                            account_id: &source.account_id,
+                            list_id: &source.id,
+                            resource_url: &url,
+                            expected_etag: &etag,
+                        },
+                        &TaskEdit::Status(filter.wire().into()),
+                        false,
+                        password,
+                    ),
                     Action::Move(dest) => tasks_sync::move_remote_task(
                         &mut store,
                         tasks_sync::ObservedTask {
@@ -443,6 +571,18 @@ impl Prototype {
                     ),
                 }
                 .map_err(|e| e.to_string())
+                .and_then(|outcome| {
+                    if matches!(outcome, tasks_sync::CreationOutcome::Confirmed)
+                        && let Some((uid, filter, _)) = custom
+                    {
+                        store
+                            .set_custom_status(&source.id, &uid, filter)
+                            .map_err(|e| {
+                                format!("Task saved, but status assignment could not be saved: {e}")
+                            })?;
+                    }
+                    Ok(outcome)
+                })
             })();
             let _ = tx.send_blocking(result);
         });

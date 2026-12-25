@@ -4,21 +4,8 @@ use super::{
 };
 use gpui::{Context, div, prelude::*, px, rgb};
 
-const TABS: [(TaskFilter, &str); 4] = [
-    (TaskFilter::All, "All"),
-    (TaskFilter::Planned, "Planned"),
-    (TaskFilter::Doing, "Doing"),
-    (TaskFilter::Done, "Done"),
-];
-
-pub(super) fn category(todo: &Todo) -> Option<TaskFilter> {
-    match todo.status.as_deref() {
-        Some("COMPLETED") => Some(TaskFilter::Done),
-        Some("CANCELLED") => None,
-        Some("IN-PROCESS") => Some(TaskFilter::Doing),
-        _ if todo.due.is_some() || todo.start.is_some() => Some(TaskFilter::Planned),
-        _ => Some(TaskFilter::Doing),
-    }
+pub(super) fn category(todo: &Todo) -> TaskFilter {
+    TaskFilter::from_status(todo.status.as_deref().unwrap_or("NEEDS-ACTION"))
 }
 
 pub(super) fn remote_caption(status: &str, todo: &Todo) -> String {
@@ -57,30 +44,97 @@ pub(super) fn caption(status: &str, label: &str, raw: Option<&str>) -> String {
 }
 
 impl RemoteView {
-    // Build these once after all local drafts have been applied to the server snapshot.
+    pub(super) fn status_for(&self, task: &super::RemoteTask) -> TaskFilter {
+        let base = category(&task.todo);
+        if base == TaskFilter::Planned {
+            self.custom_statuses
+                .get(&task.todo.uid)
+                .copied()
+                .unwrap_or(base)
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn indices(&self, filter: TaskFilter) -> &[usize] {
+        self.filtered.get(&filter).map_or(&[], Vec::as_slice)
+    }
+
+    // Index the effective server snapshot after applying offline drafts.
     pub(super) fn index_filters(&mut self) {
-        self.filtered = Default::default();
+        self.filtered.clear();
         for (index, task) in self.tasks.iter().enumerate() {
-            self.filtered[TaskFilter::All as usize].push(index);
-            if let Some(filter) = category(&task.todo) {
-                self.filtered[filter as usize].push(index);
-            }
+            let status = self.status_for(task);
+            self.filtered
+                .entry(TaskFilter::All)
+                .or_default()
+                .push(index);
+            self.filtered.entry(status).or_default().push(index);
         }
     }
 }
 
 pub(super) fn empty_message(filter: TaskFilter) -> &'static str {
-    match filter {
-        TaskFilter::Doing => "No active tasks. Add a task below to get started.",
-        TaskFilter::Planned => {
-            "To plan a task, set its status to Not started and save a start date or due date."
-        }
-        TaskFilter::Done => "No completed tasks yet.",
-        TaskFilter::All => "Add your first task below.",
+    if filter == TaskFilter::All {
+        "Add your first task below."
+    } else {
+        "No tasks with this status. Open a task and choose Status to move it here."
     }
 }
 
 impl Prototype {
+    pub(super) fn status_name(&self, filter: TaskFilter) -> &str {
+        self.statuses
+            .iter()
+            .find(|s| s.filter == filter)
+            .map_or("Unknown status", |s| s.name.as_str())
+    }
+
+    pub(super) fn reload_statuses(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let result = (|| -> Result<(), tasks_core::Error> {
+            self.statuses = store.status_definitions()?;
+            for (list, view) in &mut self.remote_views {
+                view.custom_statuses = store.custom_statuses(list)?;
+                view.index_filters();
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.error = Some(format!("Could not refresh statuses: {e}"));
+            return;
+        }
+        if self.filter != TaskFilter::All && !self.statuses.iter().any(|s| s.filter == self.filter)
+        {
+            self.filter = TaskFilter::All;
+            self.page = 0;
+        }
+        let selected = self.selected_task.as_ref().map(|t| t.id.clone());
+        self.load_page(self.page);
+        self.selected_task = self
+            .tasks
+            .iter()
+            .find(|t| Some(&t.id) == selected.as_ref())
+            .cloned();
+        if let Some(task) = &self.selected_remote
+            && self.filter != TaskFilter::All
+            && self
+                .selected_list
+                .as_ref()
+                .and_then(|list| self.remote_views.get(list))
+                .is_none_or(|v| v.status_for(task) != self.filter)
+        {
+            self.selected_remote = None;
+        }
+    }
+
+    pub(super) fn filter_count(&self, view: Option<&RemoteView>, filter: TaskFilter) -> u64 {
+        self.local_counts.get(&filter).copied().unwrap_or_default()
+            + view.map_or(0, |v| v.indices(filter).len() as u64)
+    }
+
     pub(super) fn change_filter(&mut self, filter: TaskFilter) {
         if self.filter == filter || !self.can_change_selection() {
             return;
@@ -95,20 +149,21 @@ impl Prototype {
         light: bool,
         view: Option<&RemoteView>,
         cx: &Context<Self>,
-    ) -> gpui::Div {
+    ) -> impl IntoElement + use<> {
         let mut bar = div()
             .flex()
             .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .gap_1();
-        for (filter, label) in TABS {
-            let slot = filter as usize;
-            let count = self.local_counts[slot] + view.map_or(0, |v| v.filtered[slot].len() as u64);
+        let tabs = std::iter::once((TaskFilter::All, "All"))
+            .chain(self.statuses.iter().map(|s| (s.filter, s.name.as_str())));
+        for (filter, label) in tabs {
+            let count = self.filter_count(view, filter);
             let active = self.filter == filter;
             let tint = if light { 0xdce9ff } else { 0x263e60 };
             bar = bar.child(
-                action_button(("task-filter", slot))
+                action_button(format!("task-filter-{filter:?}"))
                     .selected(active)
                     .items_center()
                     .justify_center()
@@ -124,7 +179,7 @@ impl Prototype {
                     .when(active, |b| {
                         b.bg(rgb(tint)).font_weight(gpui::FontWeight::SEMIBOLD)
                     })
-                    .child(label)
+                    .child(label.to_owned())
                     .child(
                         div()
                             .rounded_full()
@@ -145,7 +200,7 @@ impl Prototype {
                     })),
             );
         }
-        bar
+        bar.id("status-filters").max_h(px(120.)).overflow_y_scroll()
     }
 }
 
@@ -154,15 +209,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_filters_use_the_effective_status_and_dates() {
+    fn remote_filters_use_status_independently_of_dates() {
         use TaskFilter::*;
         for (fields, expected) in [
-            ("STATUS:NEEDS-ACTION", Some(Doing)),
-            ("DTSTART:20270101T120000Z", Some(Planned)),
-            ("DUE;VALUE=DATE:20270101", Some(Planned)),
-            ("DUE;VALUE=DATE:20270101\r\nSTATUS:IN-PROCESS", Some(Doing)),
-            ("DUE;VALUE=DATE:20270101\r\nSTATUS:COMPLETED", Some(Done)),
-            ("STATUS:CANCELLED", None),
+            ("STATUS:NEEDS-ACTION", Planned),
+            ("DTSTART:20270101T120000Z", Planned),
+            ("DUE;VALUE=DATE:20270101", Planned),
+            ("DUE;VALUE=DATE:20270101\r\nSTATUS:IN-PROCESS", Doing),
+            ("DUE;VALUE=DATE:20270101\r\nSTATUS:COMPLETED", Done),
+            ("STATUS:CANCELLED", Cancelled),
         ] {
             let body = format!(
                 "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:filter\r\n{fields}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"

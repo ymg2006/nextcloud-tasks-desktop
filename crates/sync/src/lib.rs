@@ -1579,9 +1579,9 @@ pub fn queue_remote_completion_guarded(
             .ok_or(tasks_core::Error::StaleTask)?,
         None => return Err(tasks_core::Error::StaleTask.into()),
     };
-    if let Some(guard) = reminder {
-        let tasks = tasks_ical::parse_resource(&base.icalendar)?;
-        if tasks.len() != 1
+    let tasks = tasks_ical::parse_resource(&base.icalendar)?;
+    if let Some(guard) = reminder
+        && (tasks.len() != 1
             || tasks[0].uid != guard.uid
             || tasks[0].recurrence_id.is_some()
             || tasks[0].recurrence_rule.is_some()
@@ -1592,10 +1592,9 @@ pub fn queue_remote_completion_guarded(
             || tasks[0]
                 .percent_complete
                 .as_ref()
-                .is_some_and(|p| p.value == "100")
-        {
-            return Err(Error::InvalidCreation);
-        }
+                .is_some_and(|p| p.value == "100"))
+    {
+        return Err(Error::InvalidCreation);
     }
     tasks_ical::replace_master_completion(&base.icalendar, completed_at)?;
     let timestamp = completed_at.map(|date| date.format("%Y%m%dT%H%M%SZ").to_string());
@@ -1607,6 +1606,10 @@ pub fn queue_remote_completion_guarded(
         expected_revision,
         timestamp.as_deref(),
         reminder,
+        tasks
+            .iter()
+            .find(|t| t.recurrence_id.is_none())
+            .map(|t| t.uid.as_str()),
     )?)
 }
 
@@ -2393,7 +2396,63 @@ pub fn capture_remote_tasks(
         })
         .collect();
     store.record_remote_inventory(account_id, list_id, &items)?;
+    reconcile_custom_statuses(store, list_id, &items)?;
     Ok(items.len())
+}
+
+// A confirmed change made in another client supersedes device-only status
+// assignments. Never infer a change from a missing or unreadable resource.
+fn reconcile_custom_statuses(
+    store: &mut Store,
+    list_id: &str,
+    items: &[RemoteResource],
+) -> Result<(), Error> {
+    let custom = store.custom_statuses(list_id)?;
+    if !custom.is_empty() {
+        for item in items {
+            let Ok(todos) = tasks_ical::parse_resource(&item.icalendar) else {
+                continue;
+            };
+            for todo in todos {
+                if todo.recurrence_id.is_none()
+                    && custom.contains_key(&todo.uid)
+                    && let Some(status) = todo.status.as_deref()
+                    && matches!(status, "IN-PROCESS" | "COMPLETED" | "CANCELLED")
+                {
+                    store.set_custom_status(
+                        list_id,
+                        &todo.uid,
+                        tasks_core::TaskFilter::from_status(status),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn external_status_changes_supersede_custom_assignments() {
+    let mut store = Store::in_memory().unwrap();
+    let account = store
+        .create_account("https://example.test/", "alice")
+        .unwrap();
+    let list = store
+        .register_remote_list(&account, "https://example.test/tasks/", "Tasks")
+        .unwrap();
+    store.save_status(None, "Waiting").unwrap();
+    let custom = store.status_definitions().unwrap()[4].filter;
+    store.set_custom_status(&list, "one", custom).unwrap();
+    let resource = |status: &str| {
+        RemoteResource {
+        url:"https://example.test/tasks/a.ics".into(),etag:"\"v1\"".into(),
+        icalendar:format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:one\r\nSTATUS:{status}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n").into_bytes(),
+    }
+    };
+    reconcile_custom_statuses(&mut store, &list, &[resource("NEEDS-ACTION")]).unwrap();
+    assert_eq!(store.custom_statuses(&list).unwrap()["one"], custom);
+    reconcile_custom_statuses(&mut store, &list, &[resource("IN-PROCESS")]).unwrap();
+    assert!(store.custom_statuses(&list).unwrap().is_empty());
 }
 
 pub struct ObservedTask<'a> {

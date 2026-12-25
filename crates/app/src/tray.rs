@@ -3,8 +3,17 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Controls::{
+                DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED, ODT_MENU,
+            },
+            HiDpi::GetDpiForWindow,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -49,13 +58,16 @@ pub enum Action {
 // The application has one main window. All access, including subclass callbacks,
 // stays on its UI thread. Never hold a borrow across a Windows call.
 thread_local! {
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
+    static DRAWING_MENU: Cell<bool> = const { Cell::new(false) };
     static CAN_CREATE: Cell<bool> = const { Cell::new(false) };
     static READY: Cell<bool> = const { Cell::new(false) };
     static MINIMIZE: Cell<bool> = const { Cell::new(false) };
     static CLOSE: Cell<bool> = const { Cell::new(false) };
     static ACTIONS: RefCell<Option<async_channel::Sender<Action>>> = const { RefCell::new(None) };
 }
-pub fn set_can_create(value: bool) {
+pub fn update_menu(light: bool, value: bool) {
+    LIGHT.set(light);
     CAN_CREATE.set(value);
 }
 
@@ -143,6 +155,23 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     // All handles are used on the owning UI thread. Explorer can restart while hidden.
     unsafe {
+        if DRAWING_MENU.get() && wp == 0 && lp != 0 {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            if msg == WM_MEASUREITEM {
+                let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
+                if item.CtlType == ODT_MENU {
+                    item.itemWidth = (200 * dpi / 96) as u32;
+                    item.itemHeight = (32 * dpi / 96) as u32;
+                    return 1;
+                }
+            } else if msg == WM_DRAWITEM {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                if item.CtlType == ODT_MENU {
+                    draw_item(item, dpi);
+                    return 1;
+                }
+            }
+        }
         if msg == WM_NCDESTROY {
             READY.set(false);
             ACTIONS.take();
@@ -181,6 +210,69 @@ unsafe extern "system" fn callback(
     }
 }
 
+// Keep the Win32 menu's keyboard handling and accessible labels. Let Windows
+// paint high-contrast menus and the default light menu itself.
+fn use_dark_menu() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    !LIGHT.get()
+        && unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                (&raw mut contrast).cast(),
+                0,
+            ) != 0
+        }
+        && contrast.dwFlags & HCF_HIGHCONTRASTON == 0
+}
+
+// Win32 COLORREF uses BGR order.
+const BACKGROUND: u32 = 0x2d241d;
+unsafe fn draw_item(item: &DRAWITEMSTRUCT, dpi: i32) {
+    unsafe {
+        let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
+        let highlighted = item.itemState & ODS_SELECTED != 0 && !disabled;
+        let dc = item.hDC;
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        let mut rect = item.rcItem;
+        SetDCBrushColor(dc, if highlighted { 0x76472b } else { BACKGROUND });
+        FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+        if item.itemID == 3 {
+            let mut line = rect;
+            line.left += 8 * dpi / 96;
+            line.right -= 8 * dpi / 96;
+            line.bottom = line.top + 1;
+            SetDCBrushColor(dc, 0x58493c);
+            FillRect(dc, &line, GetStockObject(DC_BRUSH));
+        }
+        rect.left += 14 * dpi / 96;
+        let mut text = [0u16; 128];
+        let length = GetMenuStringW(
+            item.hwndItem as HMENU,
+            item.itemID,
+            text.as_mut_ptr(),
+            text.len() as i32,
+            MF_BYCOMMAND,
+        );
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, if disabled { 0xa99b90 } else { 0xfff6f1 });
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            length,
+            &mut rect,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        RestoreDC(dc, saved);
+    }
+}
+
 unsafe fn menu(hwnd: HWND) {
     unsafe {
         let mut point = POINT::default();
@@ -206,8 +298,33 @@ unsafe fn menu(hwnd: HWND) {
         if IsWindowVisible(hwnd) != 0 {
             AppendMenuW(menu, MF_STRING, 2, w!("Hide to tray"));
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let dark = use_dark_menu();
+        if !dark {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
         AppendMenuW(menu, MF_STRING, 3, w!("Quit"));
+        let mut background = std::ptr::null_mut();
+        if dark {
+            background = CreateSolidBrush(BACKGROUND);
+            let info = MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND,
+                hbrBack: background,
+                ..Default::default()
+            };
+            if !background.is_null() && SetMenuInfo(menu, &info) != 0 {
+                DRAWING_MENU.set(true);
+                let style = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE,
+                    fType: MFT_OWNERDRAW,
+                    ..Default::default()
+                };
+                for id in [1, 2, 3, 4, 5] {
+                    SetMenuItemInfoW(menu, id, 0, &style);
+                }
+            }
+        }
         SetForegroundWindow(hwnd);
         let action = TrackPopupMenu(
             menu,
@@ -218,7 +335,11 @@ unsafe fn menu(hwnd: HWND) {
             hwnd,
             std::ptr::null(),
         );
+        DRAWING_MENU.set(false);
         DestroyMenu(menu);
+        if !background.is_null() {
+            DeleteObject(background);
+        }
         PostMessageW(hwnd, WM_NULL, 0, 0);
         match action {
             1 => show(hwnd),

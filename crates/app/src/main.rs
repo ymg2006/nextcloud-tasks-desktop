@@ -5750,7 +5750,8 @@ impl Render for Prototype {
                 && (list.local_only || list.can_create == Some(true))
         });
         #[cfg(windows)]
-        tray::set_can_create(
+        tray::update_menu(
+            light,
             can_create
                 && !self
                     .bulk

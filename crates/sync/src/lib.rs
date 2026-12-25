@@ -1412,9 +1412,7 @@ pub fn queue_remote_summary(
         Some(draft) if Some(draft.revision) == expected_revision => draft.base,
         Some(_) => return Err(tasks_core::Error::StaleTask.into()),
         None if expected_revision.is_none() => store
-            .observed_remote_resources(list_id)?
-            .into_iter()
-            .find(|resource| resource.url == resource_url)
+            .observed_resource(list_id, resource_url)?
             .ok_or(tasks_core::Error::StaleTask)?,
         None => return Err(tasks_core::Error::StaleTask.into()),
     };
@@ -1446,9 +1444,7 @@ pub fn queue_remote_description(
         Some(draft) if Some(draft.revision) == expected_revision => draft.base,
         Some(_) => return Err(tasks_core::Error::StaleTask.into()),
         None if expected_revision.is_none() => store
-            .observed_remote_resources(list_id)?
-            .into_iter()
-            .find(|resource| resource.url == resource_url)
+            .observed_resource(list_id, resource_url)?
             .ok_or(tasks_core::Error::StaleTask)?,
         None => return Err(tasks_core::Error::StaleTask.into()),
     };
@@ -1481,9 +1477,7 @@ pub fn queue_remote_priority(
         Some(draft) if Some(draft.revision) == expected_revision => draft.base,
         Some(_) => return Err(tasks_core::Error::StaleTask.into()),
         None if expected_revision.is_none() => store
-            .observed_remote_resources(list_id)?
-            .into_iter()
-            .find(|resource| resource.url == resource_url)
+            .observed_resource(list_id, resource_url)?
             .ok_or(tasks_core::Error::StaleTask)?,
         None => return Err(tasks_core::Error::StaleTask.into()),
     };
@@ -1515,9 +1509,7 @@ pub fn queue_remote_due_date(
         Some(draft) if Some(draft.revision) == expected_revision => draft.base,
         Some(_) => return Err(tasks_core::Error::StaleTask.into()),
         None if expected_revision.is_none() => store
-            .observed_remote_resources(list_id)?
-            .into_iter()
-            .find(|resource| resource.url == resource_url)
+            .observed_resource(list_id, resource_url)?
             .ok_or(tasks_core::Error::StaleTask)?,
         None => return Err(tasks_core::Error::StaleTask.into()),
     };
@@ -1573,9 +1565,7 @@ pub fn queue_remote_completion_guarded(
         Some(draft) if Some(draft.revision) == expected_revision => draft.base,
         Some(_) => return Err(tasks_core::Error::StaleTask.into()),
         None if expected_revision.is_none() => store
-            .observed_remote_resources(list_id)?
-            .into_iter()
-            .find(|resource| resource.url == resource_url)
+            .observed_resource(list_id, resource_url)?
             .ok_or(tasks_core::Error::StaleTask)?,
         None => return Err(tasks_core::Error::StaleTask.into()),
     };
@@ -2416,6 +2406,7 @@ fn reconcile_custom_statuses(
             for todo in todos {
                 if todo.recurrence_id.is_none()
                     && custom.contains_key(&todo.uid)
+                    && store.property_draft(list_id, &item.url)?.is_none()
                     && let Some(status) = todo.status.as_deref()
                     && matches!(status, "IN-PROCESS" | "COMPLETED" | "CANCELLED")
                 {
@@ -2514,31 +2505,7 @@ pub fn edit_remote_task(
         return Err(Error::ObservationChanged);
     }
     if let tasks_ical::TaskEdit::Parent(Some(parent)) = edit {
-        let mut graph = std::collections::HashMap::new();
-        for resource in client.read_tasks(&collection)? {
-            let parsed = tasks_ical::parse_resource(&resource.icalendar)?;
-            if parsed.len() != 1
-                || graph
-                    .insert(parsed[0].uid.clone(), parsed[0].parent_uids.clone())
-                    .is_some()
-            {
-                return Err(Error::ParentUnavailable);
-            }
-        }
-        let mut todo = vec![parent.clone()];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(uid) = todo.pop() {
-            if uid == tasks[0].uid || !seen.insert(uid.clone()) {
-                return Err(Error::ParentUnavailable);
-            }
-            todo.extend(
-                graph
-                    .get(&uid)
-                    .ok_or(Error::ParentUnavailable)?
-                    .iter()
-                    .cloned(),
-            );
-        }
+        check_parent(client.read_tasks(&collection)?, &tasks[0].uid, parent)?;
     }
     let body = tasks_ical::edit_task(&cached.icalendar, edit)?;
     match client.update_resource(&collection, resource_url, expected_etag, &body) {
@@ -2578,13 +2545,31 @@ pub fn move_remote_task(
     allow_http: bool,
     password: String,
 ) -> Result<CreationOutcome, Error> {
+    move_task(
+        store,
+        observed,
+        destination_list_id,
+        allow_http,
+        password,
+        None,
+    )
+}
+
+fn move_task(
+    store: &mut Store,
+    observed: ObservedTask<'_>,
+    destination_list_id: &str,
+    allow_http: bool,
+    password: String,
+    queued: Option<&tasks_core::PropertyDraft>,
+) -> Result<CreationOutcome, Error> {
     let ObservedTask {
         account_id,
         list_id,
         resource_url,
         expected_etag,
     } = observed;
-    if store.has_remote_pending_work(account_id, list_id, resource_url)? {
+    if queued.is_none() && store.has_remote_pending_work(account_id, list_id, resource_url)? {
         return Err(Error::ObservationChanged);
     }
     let cached = store
@@ -2645,6 +2630,11 @@ pub fn move_remote_task(
         .join(&target)
         .map_err(|_| Error::ObservationChanged)?
         .to_string();
+    if let Some(draft) = queued
+        && !store.begin_property_upload(draft)?
+    {
+        return Err(Error::ObservationChanged);
+    }
     match client.move_resource(source, resource_url, destination, &target, expected_etag) {
         Ok(()) => {
             let source_items = match client.read_tasks(&source_url) {
@@ -2684,3 +2674,39 @@ pub fn move_remote_task(
         Err(_) => Ok(CreationOutcome::NeedsReconciliation),
     }
 }
+
+fn check_parent(
+    resources: Vec<tasks_caldav::CalendarResource>,
+    child: &str,
+    parent: &str,
+) -> Result<(), Error> {
+    let mut graph = std::collections::HashMap::new();
+    for resource in resources {
+        let parsed = tasks_ical::parse_resource(&resource.icalendar)?;
+        if parsed.len() != 1
+            || graph
+                .insert(parsed[0].uid.clone(), parsed[0].parent_uids.clone())
+                .is_some()
+        {
+            return Err(Error::ParentUnavailable);
+        }
+    }
+    let mut todo = vec![parent.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(uid) = todo.pop() {
+        if uid == child || !seen.insert(uid.clone()) {
+            return Err(Error::ParentUnavailable);
+        }
+        todo.extend(
+            graph
+                .get(&uid)
+                .ok_or(Error::ParentUnavailable)?
+                .iter()
+                .cloned(),
+        );
+    }
+    Ok(())
+}
+
+mod properties;
+pub use properties::{PropertyChange, queue_property, sync_list_properties};

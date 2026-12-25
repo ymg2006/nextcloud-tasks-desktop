@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod property;
+pub use property::PropertyDraft;
 mod server_reminder;
 pub use server_reminder::{ServerReminderDraft, ServerReminderInput};
 
@@ -344,7 +346,7 @@ impl Store {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 32 {
+        if version > 33 {
             return Err(Error::NewerSchema(version));
         }
         if version == 0 {
@@ -537,6 +539,12 @@ impl Store {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("migration_32.sql"))?;
             tx.pragma_update(None, "user_version", 32)?;
+            tx.commit()?;
+        }
+        if version < 33 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("migration_33.sql"))?;
+            tx.pragma_update(None, "user_version", 33)?;
             tx.commit()?;
         }
         Ok(Self { db })
@@ -1086,7 +1094,7 @@ impl Store {
         if etag != expected_etag {
             return Err(Error::StaleTask);
         }
-        let has_local_changes: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_summary_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_description_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_completion_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_priority_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_due_date_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM server_reminder_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_deletion_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM tasks t JOIN mutation_queue q ON q.entity_id=t.id WHERE t.list_id=?1 AND t.remote_url=?2 AND q.state<>'acknowledged')", params![list_id,remote_url], |r| r.get(0))?;
+        let has_local_changes: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM property_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_summary_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_description_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_completion_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_priority_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_due_date_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM server_reminder_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM remote_deletion_drafts WHERE list_id=?1 AND remote_url=?2 UNION ALL SELECT 1 FROM tasks t JOIN mutation_queue q ON q.entity_id=t.id WHERE t.list_id=?1 AND t.remote_url=?2 AND q.state<>'acknowledged')", params![list_id,remote_url], |r| r.get(0))?;
         if has_local_changes {
             return Err(Error::StaleTask);
         }
@@ -2170,7 +2178,7 @@ impl Store {
         list_id: &str,
         remote_url: &str,
     ) -> Result<bool, Error> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM task_lists l WHERE l.id=?2 AND l.account_id=?1 AND (EXISTS(SELECT 1 FROM remote_summary_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_description_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_completion_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_priority_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_due_date_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM server_reminder_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_deletion_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM tasks t JOIN mutation_queue q ON q.entity_id=t.id WHERE t.list_id=?2 AND t.remote_url=?3 AND q.state<>'acknowledged'))) ", params![account_id,list_id,remote_url], |r| r.get(0))?)
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM task_lists l WHERE l.id=?2 AND l.account_id=?1 AND (EXISTS(SELECT 1 FROM property_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_summary_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_description_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_completion_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_priority_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_due_date_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM server_reminder_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM remote_deletion_drafts WHERE list_id=?2 AND remote_url=?3) OR EXISTS(SELECT 1 FROM tasks t JOIN mutation_queue q ON q.entity_id=t.id WHERE t.list_id=?2 AND t.remote_url=?3 AND q.state<>'acknowledged'))) ", params![account_id,list_id,remote_url], |r| r.get(0))?)
     }
 
     pub fn task_details(&self, id: &str) -> Result<TaskDetails, Error> {
@@ -2857,7 +2865,7 @@ impl Store {
 
     pub fn pending_count(&self) -> Result<i64, Error> {
         Ok(self.db.query_row(
-            "SELECT count(*) FROM mutation_queue WHERE state != 'acknowledged'",
+            "SELECT count(*) + (SELECT count(*) FROM property_drafts) FROM mutation_queue WHERE state != 'acknowledged'",
             [],
             |r| r.get(0),
         )?)
@@ -2889,7 +2897,7 @@ impl Store {
 
     pub fn has_actionable_changes(&self, account_id: &str, list_id: &str) -> Result<bool, Error> {
         Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mutation_queue WHERE account_id=?1 AND depends_on_entity=?2 AND kind IN ('create_task','update_remote_summary','update_remote_description','update_remote_completion','update_remote_priority','update_remote_due_date','delete_remote_resource') AND state IN ('pending','prepared','unknown'))",
+            "SELECT EXISTS(SELECT 1 FROM property_drafts WHERE account_id=?1 AND list_id=?2 AND blocked=0) OR EXISTS(SELECT 1 FROM mutation_queue WHERE account_id=?1 AND depends_on_entity=?2 AND kind IN ('create_task','update_remote_summary','update_remote_description','update_remote_completion','update_remote_priority','update_remote_due_date','delete_remote_resource') AND state IN ('pending','prepared','unknown'))",
             params![account_id, list_id], |r| r.get(0),
         )?)
     }
@@ -4257,7 +4265,7 @@ fn ensure_account_removable(db: &Connection, account_id: &str) -> Result<(), Err
     if !exists {
         return Err(Error::NotFound);
     }
-    let unsafe_to_remove: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM mutation_queue WHERE account_id=?1 AND state<>'acknowledged' UNION ALL SELECT 1 FROM task_lists WHERE account_id=?1 AND remote_url IS NULL UNION ALL SELECT 1 FROM tasks t JOIN task_lists l ON l.id=t.list_id WHERE l.account_id=?1 AND t.remote_url IS NULL AND t.deleted=0 UNION ALL SELECT 1 FROM local_reminders r JOIN tasks t ON t.id=r.task_id JOIN task_lists l ON l.id=t.list_id WHERE l.account_id=?1 UNION ALL SELECT 1 FROM remote_local_reminders r JOIN task_lists l ON l.id=r.list_id WHERE l.account_id=?1 UNION ALL SELECT 1 FROM remote_summary_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_description_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_completion_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_priority_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_due_date_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_deletion_drafts WHERE account_id=?1)", [account_id], |r| r.get(0))?;
+    let unsafe_to_remove: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM mutation_queue WHERE account_id=?1 AND state<>'acknowledged' UNION ALL SELECT 1 FROM task_lists WHERE account_id=?1 AND remote_url IS NULL UNION ALL SELECT 1 FROM tasks t JOIN task_lists l ON l.id=t.list_id WHERE l.account_id=?1 AND t.remote_url IS NULL AND t.deleted=0 UNION ALL SELECT 1 FROM local_reminders r JOIN tasks t ON t.id=r.task_id JOIN task_lists l ON l.id=t.list_id WHERE l.account_id=?1 UNION ALL SELECT 1 FROM remote_local_reminders r JOIN task_lists l ON l.id=r.list_id WHERE l.account_id=?1 UNION ALL SELECT 1 FROM remote_summary_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_description_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_completion_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_priority_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_due_date_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM remote_deletion_drafts WHERE account_id=?1 UNION ALL SELECT 1 FROM property_drafts WHERE account_id=?1)", [account_id], |r| r.get(0))?;
     if unsafe_to_remove {
         return Err(Error::AccountHasLocalChanges);
     }

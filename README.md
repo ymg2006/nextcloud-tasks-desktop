@@ -46,7 +46,7 @@ In **Settings → Task statuses**, enter a name such as *Waiting for review* and
 
 You can rename and reorder the four built-in statuses. They correspond to Nextcloud’s not started, in progress, completed, and cancelled states. Custom statuses use Nextcloud’s not started state. Custom assignments, names, and order stay on this device. Removing a custom status moves its tasks to the built-in Planned status, even if you renamed it.
 
-For a task already on Nextcloud, changing its underlying status requires a connection and write access. Finish syncing pending completion changes first.
+When you choose a status on a writable task, its card and filter counts update immediately. You can keep editing offline. NextTasks saves pending changes on this device and syncs them in the background.
 
 ## Where is my task?
 
@@ -59,8 +59,10 @@ Check the label below the title or in **Task details**.
 | Cloud · Synced | The task matches the last server copy known to the app. |
 | Cloud · Cached | A refresh is in progress or the app could not confirm the latest version. |
 | Cloud · Edits pending | The device has changes that still need to reach Nextcloud. |
+| Cloud · Move pending | The task appears in its destination list while NextTasks confirms the move. |
+| Cloud · Edit needs review | The server copy changed or Nextcloud could not confirm the edit. |
 
-A conflict means the server and local versions need review. If the connection drops during a save, refresh the list before trying again. Some changes, including moves and edits under **More properties**, need a live connection.
+Use **Sync pending** to try again after reconnecting. If a property edit needs review, copy any values you want to keep before choosing **Discard pending edit and refresh**. This loads the server version so you can reapply your changes.
 
 ## Dates and reminders
 

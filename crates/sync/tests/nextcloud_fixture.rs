@@ -529,6 +529,79 @@ fn direct_edits_and_move_with_nextcloud() {
         tasks_ical::TaskEdit::Class("PRIVATE".into()),
         tasks_ical::TaskEdit::Parent(Some(parent_uid.clone())),
     ];
+    // Multiple offline edits use one conditional write, then the server returns the saved values.
+    for edit in [
+        tasks_ical::TaskEdit::Status("IN-PROCESS".into()),
+        tasks_ical::TaskEdit::Location("Offline".into()),
+    ] {
+        tasks_sync::queue_property(
+            &mut store,
+            tasks_sync::ObservedTask {
+                account_id: &account,
+                list_id: &source,
+                resource_url: &task_url,
+                expected_etag: &find("Direct edit task").etag,
+            },
+            tasks_sync::PropertyChange::Edit(edit),
+        )
+        .unwrap();
+    }
+    let alarm = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+    let base = find("Direct edit task");
+    tasks_sync::queue_property(
+        &mut store,
+        tasks_sync::ObservedTask {
+            account_id: &account,
+            list_id: &source,
+            resource_url: &task_url,
+            expected_etag: &base.etag,
+        },
+        tasks_sync::PropertyChange::Reminder {
+            uid: tasks_ical::parse_resource(&base.icalendar).unwrap()[0]
+                .uid
+                .clone(),
+            at: Some(alarm),
+        },
+    )
+    .unwrap();
+    tasks_sync::queue_remote_description(
+        &mut store,
+        &account,
+        &source,
+        &task_url,
+        &base.etag,
+        None,
+        "Mixed offline edit",
+    )
+    .unwrap();
+    assert_eq!(store.property_drafts(&source).unwrap().len(), 1);
+    let result =
+        tasks_sync::sync_list_properties(&mut store, &account, &source, true, &password).unwrap();
+    assert_eq!(result.confirmed, 1);
+    assert!(store.property_drafts(&source).unwrap().is_empty());
+    assert_eq!(
+        tasks_sync::sync_list_descriptions(&mut store, &account, &source, true, &password)
+            .unwrap()
+            .confirmed,
+        1
+    );
+    let saved = client
+        .read_resource(
+            &store.remote_list_url(&account, &source).unwrap(),
+            &task_url,
+        )
+        .unwrap()
+        .unwrap();
+    let todo = tasks_ical::parse_resource(&saved.icalendar)
+        .unwrap()
+        .remove(0);
+    assert_eq!(todo.status.as_deref(), Some("IN-PROCESS"));
+    assert_eq!(todo.location.as_deref(), Some("Offline"));
+    assert_eq!(todo.description.as_deref(), Some("Mixed offline edit"));
+    assert_eq!(
+        tasks_ical::server_reminder(&saved.icalendar).unwrap(),
+        Some(alarm)
+    );
     for edit in &edits {
         let resource = store
             .observed_remote_resources(&source)
@@ -630,5 +703,78 @@ fn direct_edits_and_move_with_nextcloud() {
                 .summary
                 .as_deref()
                 == Some("Direct edit task"))
+    );
+    let moved = store
+        .observed_remote_resources(&destination)
+        .unwrap()
+        .into_iter()
+        .find(|r| {
+            tasks_ical::parse_resource(&r.icalendar).unwrap()[0]
+                .summary
+                .as_deref()
+                == Some("Direct edit task")
+        })
+        .unwrap();
+    tasks_sync::queue_property(
+        &mut store,
+        tasks_sync::ObservedTask {
+            account_id: &account,
+            list_id: &destination,
+            resource_url: &moved.url,
+            expected_etag: &moved.etag,
+        },
+        tasks_sync::PropertyChange::Move(source.clone()),
+    )
+    .unwrap();
+    let result =
+        tasks_sync::sync_list_properties(&mut store, &account, &destination, true, &password)
+            .unwrap();
+    assert_eq!(result.confirmed, 1);
+    assert!(store.property_drafts(&destination).unwrap().is_empty());
+    let latest = store
+        .observed_remote_resources(&source)
+        .unwrap()
+        .into_iter()
+        .find(|r| {
+            tasks_ical::parse_resource(&r.icalendar).unwrap()[0]
+                .summary
+                .as_deref()
+                == Some("Direct edit task")
+        })
+        .unwrap();
+    tasks_sync::queue_property(
+        &mut store,
+        tasks_sync::ObservedTask {
+            account_id: &account,
+            list_id: &source,
+            resource_url: &latest.url,
+            expected_etag: &latest.etag,
+        },
+        tasks_sync::PropertyChange::Edit(tasks_ical::TaskEdit::Location("Local".into())),
+    )
+    .unwrap();
+    let changed = tasks_ical::edit_task(
+        &latest.icalendar,
+        &tasks_ical::TaskEdit::Location("Elsewhere".into()),
+    )
+    .unwrap();
+    let collection = store.remote_list_url(&account, &source).unwrap();
+    client
+        .update_resource(&collection, &latest.url, &latest.etag, &changed)
+        .unwrap();
+    assert_eq!(
+        tasks_sync::sync_list_properties(&mut store, &account, &source, true, &password)
+            .unwrap()
+            .unresolved,
+        1
+    );
+    assert!(store.property_drafts(&source).unwrap()[0].blocked);
+    assert_eq!(
+        client
+            .read_resource(&collection, &latest.url)
+            .unwrap()
+            .unwrap()
+            .icalendar,
+        changed
     );
 }

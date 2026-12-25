@@ -70,7 +70,6 @@ pub(super) struct Editor {
     text: Option<Entity<InputState>>,
     editing: Option<(Property, Target)>,
     pub(super) expanded: bool,
-    saving: bool,
 }
 impl Editor {
     pub(super) fn init(&mut self, window: &mut Window, cx: &mut App) {
@@ -78,7 +77,7 @@ impl Editor {
         self.text = Some(cx.new(|cx| InputState::new(window, cx)));
     }
     pub(super) fn busy(&self) -> bool {
-        self.editing.is_some() || self.saving
+        self.editing.is_some()
     }
     fn input(&self, key: Property) -> Option<Entity<InputState>> {
         if key == Property::Start {
@@ -167,6 +166,7 @@ pub(super) enum Action {
     Edit(TaskEdit),
     Move(TaskList),
     Status(TaskFilter),
+    Reminder(String, Option<chrono::DateTime<chrono::Utc>>),
 }
 impl Prototype {
     pub(super) fn properties(&self, light: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -221,9 +221,7 @@ impl Prototype {
         } else {
             return panel.child(readonly());
         };
-        if self.editor.saving {
-            return panel.child("Saving changes…");
-        }
+
         if let Some((key, edit_target)) = &self.editor.editing {
             let key = *key;
             let Some(input) = self.editor.input(key) else {
@@ -340,7 +338,7 @@ impl Prototype {
                 div()
                     .text_xs()
                     .text_color(rgb(palette(light, MUTED)))
-                    .child("Changes save directly to Nextcloud while online."),
+                    .child("Changes save on this device and sync in the background."),
             )
         }
         for key in [
@@ -419,7 +417,7 @@ impl Prototype {
         cx.notify();
     }
     pub(super) fn apply_action(&mut self, target: Target, action: Action, cx: &mut Context<Self>) {
-        if !self.allow_mutation() || self.editor.saving {
+        if !self.allow_mutation() {
             return;
         }
         let Some(list) = self
@@ -438,6 +436,7 @@ impl Prototype {
                         let next = local_edit(expected.clone(), edit);
                         store.set_local_task_details(&id, &expected, &next)
                     }
+                    Action::Reminder(..) => return,
                     Action::Move(_) => {
                         self.error =
                             Some("Sync this task before moving it to another list.".into());
@@ -457,6 +456,7 @@ impl Prototype {
                             .iter()
                             .find(|t| Some(&t.id) == selection.as_ref())
                             .cloned();
+                        self.schedule_upload(cx);
                     }
                     Err(e) => self.error = Some(format!("Cannot save changes. {e}")),
                 }
@@ -466,166 +466,153 @@ impl Prototype {
         let Target::Remote(url, etag) = target else {
             return;
         };
-        if !self.sync_loading.is_empty() || !self.remote_loading.is_empty() {
-            self.error = Some("Wait for synchronization to finish, then save again.".into());
-            return;
-        }
-        if matches!(
-            action,
-            Action::Status(_) | Action::Edit(TaskEdit::Percent(_))
-        ) && self.selected_remote.as_ref().is_none_or(|t| {
-            t.url != url
-                || t.etag != etag
-                || t.completion_revision.is_some()
-                || t.completion_conflict.is_some()
-        }) {
-            self.error = Some("Sync or reopen this task before changing its status.".into());
-            return;
-        }
-        let custom = match action {
-            Action::Status(filter) => self.selected_remote.as_ref().map(|task| {
-                (
-                    task.todo.uid.clone(),
-                    filter,
-                    task.todo.status.as_deref().unwrap_or("NEEDS-ACTION") == filter.wire(),
-                )
-            }),
-            Action::Edit(TaskEdit::Percent(_)) => self
-                .selected_remote
-                .as_ref()
-                .map(|task| (task.todo.uid.clone(), TaskFilter::Planned, false)),
+        use tasks_sync::PropertyChange;
+        let dest = match &action {
+            Action::Move(dest) => Some(dest.id.clone()),
             _ => None,
         };
-        if let Some((uid, filter, true)) = &custom {
-            let result = self
-                .store
-                .as_mut()
-                .map(|store| store.set_custom_status(&list.id, uid, *filter));
-            match result {
-                Some(Ok(())) => {
-                    self.editor.editing = None;
-                    self.reload_statuses();
-                }
-                Some(Err(e)) => self.error = Some(format!("Could not save status: {e}")),
-                None => self.error = Some("Local database is unavailable.".into()),
-            }
-            cx.notify();
+        let change = match action {
+            Action::Status(filter) => PropertyChange::Status(filter),
+            Action::Edit(edit) => PropertyChange::Edit(edit),
+            Action::Move(dest) => PropertyChange::Move(dest.id),
+            Action::Reminder(uid, at) => PropertyChange::Reminder { uid, at },
+        };
+        let Some(store) = &mut self.store else { return };
+        if let Err(e) = tasks_sync::queue_property(
+            store,
+            tasks_sync::ObservedTask {
+                account_id: &list.account_id,
+                list_id: &list.id,
+                resource_url: &url,
+                expected_etag: &etag,
+            },
+            change,
+        ) {
+            self.error = Some(format!("Could not save this edit. {e}"));
             return;
         }
-        let (Some(path), Some(lease)) = (self.database_path.clone(), self.data_lock.clone()) else {
-            return;
-        };
-        let destination = match &action {
-            Action::Move(l) => Some(l.clone()),
-            _ => None,
-        };
-        self.editor.saving = true;
         self.error = None;
-        self.sync_loading.insert(list.id.clone());
-        if let Some(dest) = &destination {
-            self.sync_loading.insert(dest.id.clone());
+        self.editing_reminder = false;
+        self.reminder_edit_expected = None;
+        self.editor.editing = None;
+        self.pending = store.pending_count().unwrap_or(self.pending);
+        *self.view_generation.entry(list.id.clone()).or_default() += 1;
+        if let Some(dest) = dest {
+            *self.view_generation.entry(dest.clone()).or_default() += 1;
+            for id in [&list.id, &dest] {
+                match remote_view(store, id) {
+                    Ok(view) => {
+                        self.remote_views.insert(id.clone(), view);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        } else if let Some(view) = self.remote_views.get_mut(&list.id) {
+            // Only parse the edited task on the input path, even for large lists.
+            match store.property_draft(&list.id, &url) {
+                Ok(draft) => {
+                    if let Some(draft) = draft {
+                        if let Ok(items) = tasks_ical::parse_resource(&draft.body)
+                            && let [todo] = items.as_slice()
+                            && let Some(task) = view
+                                .tasks
+                                .iter_mut()
+                                .find(|t| t.url == url && t.todo.uid == todo.uid)
+                        {
+                            // Standard fields have independent drafts and conflict handling.
+                            let current = &mut task.todo;
+                            current.start = todo.start.clone();
+                            current.location = todo.location.clone();
+                            current.categories = todo.categories.clone();
+                            current.url = todo.url.clone();
+                            current.class = todo.class.clone();
+                            current.parent_uids = todo.parent_uids.clone();
+                            current.alarms = todo.alarms;
+                            if task.completion_revision.is_none() {
+                                current.status = todo.status.clone();
+                                current.completed_at = todo.completed_at.clone();
+                                current.percent_complete = todo.percent_complete.clone();
+                            }
+                            if let Ok(alarm) = tasks_ical::server_reminder(&draft.body) {
+                                view.server_times.insert(
+                                    (url.clone(), task.etag.clone()),
+                                    alarm.map(|t| t.timestamp()),
+                                );
+                            }
+                        }
+                        view.properties.insert(url, draft);
+                    }
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            }
+            if let Ok(custom) = store.custom_statuses(&list.id) {
+                view.custom_statuses = custom;
+            }
+            view.index_filters();
         }
-        let source = list.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _lease = lease;
-            let result = (|| -> Result<_, String> {
-                let mut store = Store::open(path).map_err(|e| e.to_string())?;
-                let password = read_password(&source.account_id).map_err(|e| e.to_string())?;
-                match action {
-                    Action::Edit(edit) => tasks_sync::edit_remote_task(
-                        &mut store,
-                        tasks_sync::ObservedTask {
-                            account_id: &source.account_id,
-                            list_id: &source.id,
-                            resource_url: &url,
-                            expected_etag: &etag,
-                        },
-                        &edit,
-                        false,
-                        password,
-                    ),
-                    Action::Status(filter) => tasks_sync::edit_remote_task(
-                        &mut store,
-                        tasks_sync::ObservedTask {
-                            account_id: &source.account_id,
-                            list_id: &source.id,
-                            resource_url: &url,
-                            expected_etag: &etag,
-                        },
-                        &TaskEdit::Status(filter.wire().into()),
-                        false,
-                        password,
-                    ),
-                    Action::Move(dest) => tasks_sync::move_remote_task(
-                        &mut store,
-                        tasks_sync::ObservedTask {
-                            account_id: &source.account_id,
-                            list_id: &source.id,
-                            resource_url: &url,
-                            expected_etag: &etag,
-                        },
-                        &dest.id,
-                        false,
-                        password,
-                    ),
-                }
-                .map_err(|e| e.to_string())
-                .and_then(|outcome| {
-                    if matches!(outcome, tasks_sync::CreationOutcome::Confirmed)
-                        && let Some((uid, filter, _)) = custom
-                    {
-                        store
-                            .set_custom_status(&source.id, &uid, filter)
-                            .map_err(|e| {
-                                format!("Task saved, but status assignment could not be saved: {e}")
-                            })?;
-                    }
-                    Ok(outcome)
+        self.restore_remote_selection(&list.id);
+        if self.filter != TaskFilter::All && self.page > 0 {
+            self.load_page(self.page);
+        }
+        self.schedule_upload(cx);
+        cx.notify();
+    }
+
+    pub(super) fn restore_remote_selection(&mut self, list: &str) {
+        self.selected_remote = self.selected_remote.as_ref().and_then(|selected| {
+            self.remote_views
+                .get(list)?
+                .tasks
+                .iter()
+                .find(|t| {
+                    t.url == selected.url
+                        && t.todo.uid == selected.todo.uid
+                        && t.todo.recurrence_id == selected.todo.recurrence_id
                 })
-            })();
-            let _ = tx.send_blocking(result);
+                .cloned()
         });
+        self.confirm_remote_delete = false;
+    }
+
+    pub(super) fn schedule_upload(&self, cx: &mut Context<Self>) {
+        let Some(list) = self
+            .lists
+            .iter()
+            .find(|l| Some(&l.id) == self.selected_list.as_ref() && !l.local_only)
+            .cloned()
+        else {
+            return;
+        };
+        let version = self.view_generation.get(&list.id).copied();
         cx.spawn(async move |this, cx| {
-            let result = rx.recv().await.unwrap_or_else(|_| {
-                Err("Connection interrupted. Review the task before retrying.".into())
-            });
-            let _ = this.update(cx, |state, cx| {
-                state.editor.saving = false;
-                state.sync_loading.remove(&list.id);
-                if let Some(dest) = destination {
-                    state.sync_loading.remove(&dest.id);
-                    state.load_remote(dest, cx)
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let retry = this.update(cx, |state, cx| {
+                    if state.view_generation.get(&list.id).copied() != version
+                        || !state.lists.iter().any(|l| l.id == list.id)
+                    {
+                        return false;
+                    }
+                    if state.sync_loading.contains(&list.id)
+                        || state.remote_loading.contains(&list.id)
+                    {
+                        return true;
+                    }
+                    if state.store.as_ref().is_some_and(|store| {
+                        store
+                            .has_actionable_changes(&list.account_id, &list.id)
+                            .unwrap_or(false)
+                    }) {
+                        state.sync_creations(list.clone(), cx);
+                    }
+                    false
+                });
+                if !matches!(retry, Ok(true)) {
+                    break;
                 }
-                use tasks_sync::CreationOutcome::*;
-                state.error = match result {
-                    Ok(Confirmed) => {
-                        state.editor.editing = None;
-                        state.selected_remote = None;
-                        None
-                    }
-                    Ok(Conflict) => {
-                        state.editor.editing = None;
-                        Some(
-                            "The server task changed. Reopen it to review the current version."
-                                .into(),
-                        )
-                    }
-                    Ok(NeedsReconciliation) => {
-                        state.editor.editing = None;
-                        Some(
-                            "Save outcome unknown. Review the refreshed task before retrying."
-                                .into(),
-                        )
-                    }
-                    Ok(Rejected(code)) => {
-                        Some(format!("Nextcloud rejected the change (HTTP {code})."))
-                    }
-                    Err(e) => Some(format!("Could not confirm changes. {e}")),
-                };
-                state.load_remote(list, cx);
-                cx.notify();
-            });
+            }
         })
         .detach();
     }

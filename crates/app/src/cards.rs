@@ -374,6 +374,14 @@ pub(super) fn cloud_state(
         || task.due_date_conflict.is_some()
     {
         "Cloud · Edit conflict"
+    } else if let Some(draft) = view.properties.get(&task.url) {
+        if draft.blocked {
+            "Cloud · Edit needs review"
+        } else if draft.destination.is_some() {
+            "Cloud · Move pending"
+        } else {
+            "Cloud · Edits pending"
+        }
     } else if task.unavailable {
         "Local draft · Cloud task unavailable"
     } else if task.draft_revision.is_some()

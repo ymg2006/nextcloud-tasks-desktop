@@ -169,6 +169,24 @@ pub(super) enum Action {
     Reminder(String, Option<chrono::DateTime<chrono::Utc>>),
 }
 impl Prototype {
+    pub(super) fn dismiss_task_details(&mut self, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
+        // These menus commit on selection, so closing them cannot lose typed input.
+        if matches!(
+            self.editor.editing,
+            Some((Property::Status | Property::Class, _))
+        ) {
+            self.editor.editing = None;
+        }
+        if self.can_change_selection() {
+            self.selected_task = None;
+            self.selected_remote = None;
+        }
+        cx.notify();
+    }
+
     pub(super) fn properties(&self, light: bool, cx: &mut Context<Self>) -> gpui::Div {
         let mut panel = div().flex().flex_col().flex_shrink_0().gap_1();
         if self.editing_remote

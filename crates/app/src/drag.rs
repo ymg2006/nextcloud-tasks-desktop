@@ -3,6 +3,7 @@ use properties::{Action, Target};
 #[derive(Clone)]
 pub(super) struct Drag {
     source: String,
+    identity: String,
     target: Target,
     title: String,
 }
@@ -34,12 +35,16 @@ pub(super) fn card(
     let local = matches!(target, Target::Local(..));
     let payload = Drag {
         source: source.clone(),
+        identity: identity.clone(),
         target,
         title: title.into(),
     };
     row.on_drag(payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
         .drag_over::<Drag>(|s, _, _, _| s.border_color(rgb(ACCENT)).bg(rgb(0x314873)))
         .on_drop(cx.listener(move |this, drag: &Drag, _, cx| {
+            if drag.identity == identity {
+                return;
+            }
             if this.can_change_selection() && this.selected_list.as_ref() == Some(&drag.source) {
                 if local != matches!(drag.target, Target::Local(..)) {
                     this.error = Some("Sync both tasks before linking them.".into())

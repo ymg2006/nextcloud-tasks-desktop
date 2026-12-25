@@ -6165,6 +6165,16 @@ impl Render for Prototype {
         let (detail_title, detail_body) = details.split_once('\n').unwrap_or((&details, ""));
         let mut details_panel = div()
             .id("task-details")
+            .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                if event.button == gpui::MouseButton::Left
+                    && !this
+                        .subtask_input
+                        .as_ref()
+                        .is_some_and(|(_, input)| !input.read(cx).value().trim().is_empty())
+                {
+                    this.dismiss_task_details(cx);
+                }
+            }))
             .w(px(300.))
             .when(window.viewport_size().width < px(760.), |d| d.flex_1())
             .flex_shrink_0()
@@ -6185,13 +6195,7 @@ impl Render for Prototype {
                         action_button("close-details")
                             .child("Close")
                             .text_sm()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.can_change_selection() {
-                                    this.selected_task = None;
-                                    this.selected_remote = None;
-                                }
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_task_details(cx))),
                     ),
             )
             .child(

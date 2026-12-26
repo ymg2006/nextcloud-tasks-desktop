@@ -8,6 +8,7 @@ mod properties;
 mod sorting;
 use collections::Collection;
 mod filters;
+mod runtime;
 mod startup;
 mod status_settings;
 use tasks_core::StatusDefinition;
@@ -44,7 +45,6 @@ const FOREGROUND: u32 = 0xe7edf5;
 const MUTED: u32 = 0x9caec2;
 const ACCENT: u32 = 0x63acf7;
 const PAGE_SIZE: u64 = 30;
-const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn palette(light: bool, color: u32) -> u32 {
     if !light {
@@ -197,6 +197,7 @@ struct Prototype {
     statuses: Vec<StatusDefinition>,
     status_editor: status_settings::StatusEditor,
     startup: startup::Startup,
+    runtime: runtime::Preferences,
     screen: Screen,
     sidebar_hidden: bool,
     store: Option<Store>,
@@ -1897,14 +1898,8 @@ impl Prototype {
         let result = (|| -> Result<LoadedData, String> {
             let data_dir = match data_dir {
                 Some(path) => path,
-                None => directories::ProjectDirs::from(
-                    "org",
-                    "NextcloudTasksDesktop",
-                    "NextcloudTasksDesktop",
-                )
-                .ok_or_else(|| "Could not locate the user data directory".to_owned())?
-                .data_local_dir()
-                .to_owned(),
+                None => runtime::default_dir()
+                    .ok_or_else(|| "Could not locate the user data directory".to_owned())?,
             };
             std::fs::create_dir_all(&data_dir)
                 .map_err(|e| format!("Could not create data directory: {e}"))?;
@@ -1949,6 +1944,7 @@ impl Prototype {
                 statuses: StatusDefinition::defaults(),
                 status_editor: Default::default(),
                 startup: Default::default(),
+                runtime: runtime::Preferences::load(database_path.parent().unwrap()),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
                 store: Some(store),
@@ -2022,6 +2018,7 @@ impl Prototype {
                 statuses: StatusDefinition::defaults(),
                 status_editor: Default::default(),
                 startup: Default::default(),
+                runtime: Default::default(),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
                 store: None,
@@ -2106,21 +2103,6 @@ impl Prototype {
             state.load_page(0);
         }
         state
-    }
-
-    fn start_scheduler(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                if this
-                    .update(cx, |state, cx| state.scheduler_tick(cx))
-                    .is_err()
-                {
-                    break;
-                }
-                cx.background_executor().timer(CHECK_INTERVAL).await;
-            }
-        })
-        .detach();
     }
 
     fn start_reminder_scheduler(&self, cx: &mut Context<Self>) {
@@ -8106,9 +8088,10 @@ impl Render for Prototype {
                             self.startup.enabled,
                             light,
                         )
-                        .disabled(self.startup.busy)
+                        .disabled(self.startup.busy || self.runtime.busy)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_startup(cx))),
                     )
+                    .child(self.runtime_settings(light, cx))
                     .child(
                         div()
                             .text_sm()
@@ -8208,17 +8191,18 @@ fn activate_task_window(window: &mut Window) {
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let data_dir = match args.as_slice() {
-        [] => None,
-        [flag, path] if flag == "--data-dir" && !path.is_empty() => Some(PathBuf::from(path)),
-        _ => {
-            eprintln!("Usage: nextcloud-tasks-desktop [--data-dir PATH]");
-            std::process::exit(2);
+    runtime::run();
+}
+
+fn desktop(prototype: Prototype, primary: bool) {
+    let application = gpui_platform::application();
+    #[cfg(target_os = "macos")]
+    application.on_reopen(|cx| {
+        if let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, |_, window, _| activate_task_window(window));
         }
-    };
-    let prototype = Prototype::load(data_dir);
-    gpui_platform::application().run(move |cx: &mut App| {
+    });
+    application.run(move |cx: &mut App| {
         cx.set_app_identity("org.nextcloudtasks.desktop", APP_TITLE);
         gpui_base::init(cx);
         let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
@@ -8227,7 +8211,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title(APP_TITLE);
                 let mut prototype = prototype;
                 prototype.task_input =
@@ -8329,6 +8313,9 @@ fn main() {
                     prototype
                 });
                 let window_handle = window.window_handle();
+                if primary {
+                    runtime::watch(&view, window_handle, cx);
+                }
                 #[cfg(windows)]
                 {
                     let (tx, rx) = async_channel::unbounded();
@@ -8435,27 +8422,14 @@ fn main() {
                     let _ = window_handle.update(cx, |_, window, cx| {
                         if let Some(view) = weak_view.upgrade() {
                             view.update(cx, |state, cx| {
-                                match response.action_id.as_deref() {
-                                    None => {
-                                        activate_task_window(window);
+                                if !state.handle_action(
+                                    &response.tag,
+                                    response.action_id.as_deref(),
+                                    cx,
+                                ) {
+                                    activate_task_window(window);
+                                    if response.action_id.is_none() {
                                         state.open_notification(&response.tag);
-                                    }
-                                    Some("complete") => {
-                                        if !state.complete_notification(&response.tag, cx) {
-                                            activate_task_window(window);
-                                        }
-                                    }
-                                    Some(action) => {
-                                        let seconds = match action {
-                                            "snooze-5" => 300,
-                                            "snooze-15" => 900,
-                                            "snooze-30" => 1800,
-                                            "snooze-60" => 3600,
-                                            _ => return,
-                                        };
-                                        if !state.snooze_notification(&response.tag, seconds) {
-                                            activate_task_window(window);
-                                        }
                                     }
                                 }
                                 cx.notify();
@@ -10246,6 +10220,7 @@ mod tests {
             statuses: StatusDefinition::defaults(),
             status_editor: Default::default(),
             startup: Default::default(),
+            runtime: Default::default(),
             screen: Screen::Tasks,
             sidebar_hidden: false,
             store: Some(store),

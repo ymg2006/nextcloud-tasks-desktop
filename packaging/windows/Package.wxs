@@ -35,6 +35,9 @@
         <Component Id="LaunchAtLogin" Guid="*">
           <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Nextcloud Tasks Desktop" Type="string" Value="&quot;[#AppFile]&quot;" KeyPath="yes" />
         </Component>
+        <Component Id="BackgroundAtLogin" Guid="*">
+          <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="NextTasks Background Service" Type="string" Value="&quot;[#AppFile]&quot; --background-service" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -49,6 +52,9 @@
       </Feature>
       <Feature Id="StartupFeature" Title="Start at sign-in" Level="2">
         <ComponentRef Id="LaunchAtLogin" />
+      </Feature>
+      <Feature Id="BackgroundFeature" Title="Background sync and reminders" Level="2">
+        <ComponentRef Id="BackgroundAtLogin" />
       </Feature>
     </Feature>
   </Package>

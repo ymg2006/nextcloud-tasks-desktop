@@ -13,6 +13,11 @@ $installerKey = 'HKCU:\Software\NextcloudTasksDesktop\Installer'
 $fixture = Join-Path $root ('target/installer/upgrade-fixture-' + [guid]::NewGuid().ToString())
 $logDirectory = Join-Path $fixture 'logs'
 
+function Get-BackgroundEntry {
+    if (Test-Path -LiteralPath $runKey) {
+        (Get-Item -LiteralPath $runKey).GetValue('NextTasks Background Service')
+    }
+}
 function Get-StartupEntry {
     if (Test-Path -LiteralPath $runKey) {
         (Get-Item -LiteralPath $runKey).GetValue('Nextcloud Tasks Desktop')
@@ -66,7 +71,7 @@ $oldVersion = [version](Get-ProductVersion $old)
 $newVersion = [version](Get-ProductVersion $new)
 if ($oldCode -eq $newCode -or $newVersion -le $oldVersion) { throw 'The new MSI must have a different product code and a higher version.' }
 if ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -or
-    (Test-Path -LiteralPath $desktopLink) -or (Get-StartupEntry) -or
+    (Test-Path -LiteralPath $desktopLink) -or (Get-BackgroundEntry) -or (Get-StartupEntry) -or
     (Test-Path -LiteralPath $installerKey) -or @(Get-RelatedProducts).Count -ne 0) {
     throw 'Existing installation or startup artifacts detected. Refusing upgrade test.'
 }
@@ -102,7 +107,7 @@ try {
     $exit = Invoke-Msi @('/x', $newCode, '/qn', '/norestart')
     if ($exit -ne 0) { throw "Upgrade fixture uninstall returned $exit." }
     if ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -or
-        (Test-Path -LiteralPath $desktopLink) -or (Get-StartupEntry) -or @(Get-RelatedProducts).Count -ne 0) {
+        (Test-Path -LiteralPath $desktopLink) -or (Get-BackgroundEntry) -or (Get-StartupEntry) -or @(Get-RelatedProducts).Count -ne 0) {
         throw 'Upgraded installation artifacts remain after uninstall.'
     }
 
@@ -110,7 +115,7 @@ try {
     $fresh = Invoke-Msi @('/i', ('"' + $new + '"'), '/qn', '/norestart')
     if ($fresh -ne 0) { throw "Fresh install returned $fresh." }
     $newExe = Join-Path $directory 'nextcloud-tasks-desktop.exe'
-    if ((Test-Path -LiteralPath $desktopLink) -or (Get-StartupEntry)) { throw 'Fresh install unexpectedly enabled startup features.' }
+    if ((Test-Path -LiteralPath $desktopLink) -or (Get-BackgroundEntry) -or (Get-StartupEntry)) { throw 'Fresh install unexpectedly enabled startup features.' }
 
     # Exercise the feature controls used by the app's Start at login setting.
     Add-Type @'
@@ -127,6 +132,14 @@ public static class TasksMsiFeatureProbe {
     $local = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'StartupFeature', 3)
     if ($local -ne 0) { throw "Could not enable StartupFeature ($local)." }
     if ((Get-StartupEntry) -ne ('"' + $newExe + '"')) { throw 'Startup command is missing or incorrect.' }
+    $service = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'BackgroundFeature', 3)
+    if ($service -ne 0 -or (Get-BackgroundEntry) -ne ('"' + $newExe + '" --background-service')) {
+        throw "Could not enable background service ($service)."
+    }
+    $service = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'BackgroundFeature', 2)
+    if ($service -ne 0 -or (Get-BackgroundEntry) -or (Get-StartupEntry) -ne ('"' + $newExe + '"')) {
+        throw "Could not disable background service independently ($service)."
+    }
     $absent = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'StartupFeature', 2)
     if ($absent -ne 0 -or (Get-StartupEntry)) { throw "Could not disable StartupFeature ($absent)." }
     $local = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'DesktopShortcutFeature', 3)
@@ -143,6 +156,6 @@ public static class TasksMsiFeatureProbe {
 
 }
 if ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -or
-    (Test-Path -LiteralPath $desktopLink) -or (Get-StartupEntry) -or @(Get-RelatedProducts).Count -ne 0) {
+    (Test-Path -LiteralPath $desktopLink) -or (Get-BackgroundEntry) -or (Get-StartupEntry) -or @(Get-RelatedProducts).Count -ne 0) {
     throw 'Windows upgrade fixture left installation or startup artifacts behind.'
 }

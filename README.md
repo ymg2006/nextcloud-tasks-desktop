@@ -16,7 +16,15 @@ Check the version in **Settings → General**. Download the newer package for yo
 
 The Windows installer is unsigned and the macOS app has no Apple notarization. Try a test list before using the client for important tasks.
 
-## Start at login
+## Startup and sync
+
+In **Settings → General**, turn on **Launch only one instance** to bring the existing window forward when you open NextTasks again. This also restores a window hidden in the Windows tray. The switch starts on. Turning it off disables forwarding. Only one process can edit a task database at a time. Use `--data-dir PATH` for a separate profile.
+
+**Background sync and notifications** is off by default. Turn it on to start a per-user service that syncs your lists and checks local reminders after you quit NextTasks. It starts again when you sign in, even with **Start at login** off. While the app is open, it handles sync and reminders and the service waits. Turn the switch off to stop the service and remove its login entry. Profiles opened with a custom data directory skip login registration.
+
+Choose **Sync every** to check connected lists every 1, 5, 15, 30 or 60 minutes. The default is one minute. Local reminders are checked separately every 20 seconds. Your computer needs to be awake and you need to be signed in. Allow desktop notifications and keep reminders enabled in NextTasks.
+
+### Start at login
 
 Open **Settings → General** and turn on **Start at login** to open NextTasks when you sign in. The switch is off on a fresh install. Turn it off to remove the login entry.
 
@@ -66,7 +74,7 @@ Use **Sync pending** to try again after reconnecting. If a property edit needs r
 
 ## Dates and reminders
 
-Select a task, open **Choose due date**, pick a day, and select **Save due date**. To get a notification, choose **Set local reminder**, pick a date, check the time and save. Local reminders work while the app is running. Setting a due date alone won’t send a notification.
+Select a task, open **Choose due date**, pick a day, and select **Save due date**. To get a notification, choose **Set local reminder**, pick a date, check the time and save. Local reminders work while NextTasks is running or **Background sync and notifications** is on. Setting a due date alone won’t send a notification.
 
 ![Choosing a reminder date for a task](docs/screenshots/tasks-reminder.png)
 

@@ -13,7 +13,7 @@ impl Startup {
         if self.busy {
             return;
         }
-        match enabled() {
+        match enabled(false) {
             Ok(value) => {
                 self.enabled = value;
                 self.error = None;
@@ -25,7 +25,7 @@ impl Startup {
 
 impl super::Prototype {
     pub(super) fn toggle_startup(&mut self, cx: &mut gpui::Context<Self>) {
-        if self.startup.busy {
+        if self.startup.busy || self.runtime.busy {
             return;
         }
         let desired = !self.startup.enabled;
@@ -33,8 +33,8 @@ impl super::Prototype {
         self.startup.error = None;
         cx.notify();
         let change = cx.background_executor().spawn(async move {
-            configure(desired).and_then(|()| {
-                if enabled()? == desired {
+            configure(desired, false).and_then(|()| {
+                if enabled(false)? == desired {
                     Ok(())
                 } else {
                     Err(io::Error::other("The login entry did not change."))
@@ -59,14 +59,20 @@ impl super::Prototype {
 #[cfg(windows)]
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
-const NAME: &str = "Nextcloud Tasks Desktop";
+fn name(background: bool) -> &'static str {
+    if background {
+        "NextTasks Background Service"
+    } else {
+        "Nextcloud Tasks Desktop"
+    }
+}
 
 #[cfg(windows)]
-fn registered() -> io::Result<Option<std::ffi::OsString>> {
+fn registered(background: bool) -> io::Result<Option<std::ffi::OsString>> {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
     match RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(RUN)
-        .and_then(|key| key.get_value(NAME))
+        .and_then(|key| key.get_value(name(background)))
     {
         Ok(value) => Ok(Some(value)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -75,20 +81,23 @@ fn registered() -> io::Result<Option<std::ffi::OsString>> {
 }
 
 #[cfg(windows)]
-fn command(path: &Path) -> std::ffi::OsString {
+fn command(path: &Path, background: bool) -> std::ffi::OsString {
     let mut value = std::ffi::OsString::from("\"");
     value.push(path);
     value.push("\"");
+    if background {
+        value.push(" --background-service");
+    }
     value
 }
 
 #[cfg(windows)]
-fn enabled() -> io::Result<bool> {
-    Ok(registered()?.as_ref() == Some(&command(&std::env::current_exe()?)))
+pub(super) fn enabled(background: bool) -> io::Result<bool> {
+    Ok(registered(background)?.as_ref() == Some(&command(&std::env::current_exe()?, background)))
 }
 
 #[cfg(windows)]
-fn configure(desired: bool) -> io::Result<()> {
+pub(super) fn configure(desired: bool, background: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::{Win32::System::ApplicationInstallationAndServicing::*, core::w};
     use winreg::{
@@ -113,7 +122,15 @@ fn configure(desired: bool) -> io::Result<()> {
         };
         let result = unsafe {
             let old = MsiSetInternalUI(INSTALLUILEVEL_NONE, std::ptr::null_mut());
-            let result = MsiConfigureFeatureW(code.as_ptr(), w!("StartupFeature"), state);
+            let result = MsiConfigureFeatureW(
+                code.as_ptr(),
+                if background {
+                    w!("BackgroundFeature")
+                } else {
+                    w!("StartupFeature")
+                },
+                state,
+            );
             MsiSetInternalUI(old, std::ptr::null_mut());
             result
         };
@@ -123,53 +140,64 @@ fn configure(desired: bool) -> io::Result<()> {
         return Ok(());
     }
     // A portable copy must not overwrite the installed application's entry.
-    if registered()?.is_some_and(|value| value != command(&exe)) {
+    if registered(background)?.is_some_and(|value| value != command(&exe, background)) {
         return Err(io::Error::other(
             "Another copy of NextTasks is registered for login.",
         ));
     }
     if desired {
-        user.create_subkey(RUN)?.0.set_value(NAME, &command(&exe))
-    } else if enabled()? {
+        user.create_subkey(RUN)?
+            .0
+            .set_value(name(background), &command(&exe, background))
+    } else if enabled(background)? {
         user.open_subkey_with_flags(RUN, KEY_SET_VALUE)?
-            .delete_value(NAME)
+            .delete_value(name(background))
     } else {
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn login_file() -> io::Result<std::path::PathBuf> {
+fn login_file(background: bool) -> io::Result<std::path::PathBuf> {
     let dirs =
         directories::BaseDirs::new().ok_or_else(|| io::Error::other("Missing home directory"))?;
     #[cfg(target_os = "macos")]
     {
-        Ok(dirs
-            .home_dir()
-            .join("Library/LaunchAgents/org.nextcloudtasks.desktop.plist"))
+        Ok(dirs.home_dir().join(if background {
+            "Library/LaunchAgents/org.nextcloudtasks.background.plist"
+        } else {
+            "Library/LaunchAgents/org.nextcloudtasks.desktop.plist"
+        }))
     }
     #[cfg(not(target_os = "macos"))]
-    Ok(dirs
-        .config_dir()
-        .join("autostart/org.nextcloudtasks.desktop.desktop"))
+    Ok(dirs.config_dir().join(if background {
+        "autostart/org.nextcloudtasks.background.desktop"
+    } else {
+        "autostart/org.nextcloudtasks.desktop.desktop"
+    }))
 }
 
 #[cfg(not(windows))]
-fn enabled() -> io::Result<bool> {
-    match std::fs::read_to_string(login_file()?) {
-        Ok(actual) => Ok(actual == entry(&std::env::current_exe()?)?),
+pub(super) fn enabled(background: bool) -> io::Result<bool> {
+    match std::fs::read_to_string(login_file(background)?) {
+        Ok(actual) => Ok(actual == entry(&std::env::current_exe()?, background)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
 #[cfg(not(windows))]
-fn configure(desired: bool) -> io::Result<()> {
-    write_login(&login_file()?, &std::env::current_exe()?, desired)
+pub(super) fn configure(desired: bool, background: bool) -> io::Result<()> {
+    write_login(
+        &login_file(background)?,
+        &std::env::current_exe()?,
+        desired,
+        background,
+    )
 }
 
 #[cfg(any(not(windows), test))]
-fn write_login(path: &Path, exe: &Path, desired: bool) -> io::Result<()> {
+fn write_login(path: &Path, exe: &Path, desired: bool, background: bool) -> io::Result<()> {
     if !desired {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -182,13 +210,13 @@ fn write_login(path: &Path, exe: &Path, desired: bool) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("Missing login directory"))?;
     std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(entry(exe)?.as_bytes())?;
+    tmp.write_all(entry(exe, background)?.as_bytes())?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
 #[cfg(any(not(windows), test))]
-fn entry(exe: &Path) -> io::Result<String> {
+fn entry(exe: &Path, background: bool) -> io::Result<String> {
     let raw = exe
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
@@ -204,12 +232,18 @@ fn entry(exe: &Path) -> io::Result<String> {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        let label = if background { "background" } else { "desktop" };
+        let arg = if background {
+            "<string>--background-service</string>"
+        } else {
+            ""
+        };
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>org.nextcloudtasks.desktop</string>
-  <key>ProgramArguments</key><array><string>{escaped}</string></array>
+  <key>Label</key><string>org.nextcloudtasks.{label}</string>
+  <key>ProgramArguments</key><array><string>{escaped}</string>{arg}</array>
   <key>RunAtLoad</key><true/>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict>
@@ -232,8 +266,13 @@ fn entry(exe: &Path) -> io::Result<String> {
                 _ => escaped.push(ch),
             }
         }
+        let arg = if background {
+            " --background-service"
+        } else {
+            ""
+        };
         Ok(format!(
-            "[Desktop Entry]\nType=Application\nName=NextTasks\nExec=\"{escaped}\"\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=NextTasks\nExec=\"{escaped}\"{arg}\nTerminal=false\n"
         ))
     }
 }
@@ -246,8 +285,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("login/nexttasks");
         let exe = Path::new("/Apps/Next & Tasks/$example%/nexttasks");
-        write_login(&path, exe, true).unwrap();
-        write_login(&path, exe, true).unwrap();
+        write_login(&path, exe, true, false).unwrap();
+        write_login(&path, exe, true, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         #[cfg(target_os = "macos")]
         {
@@ -263,16 +302,26 @@ mod tests {
         }
         #[cfg(not(target_os = "macos"))]
         assert!(text.contains("Exec=\"/Apps/Next & Tasks/\\\\$example%%/nexttasks\""));
-        assert!(entry(Path::new("/tmp/a\nb")).is_err());
-        write_login(&path, exe, false).unwrap();
-        write_login(&path, exe, false).unwrap();
+        assert!(entry(Path::new("/tmp/a\nb"), false).is_err());
+        write_login(&path, exe, false, false).unwrap();
+        write_login(&path, exe, false, false).unwrap();
         assert!(!path.exists());
+        write_login(&path, exe, true, true).unwrap();
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("--background-service")
+        );
     }
     #[cfg(windows)]
     #[test]
     fn quote_windows_command() {
         assert_eq!(
-            command(Path::new(r"C:\Program Files\Tasks.exe")),
+            command(Path::new("app.exe"), true),
+            r#""app.exe" --background-service"#
+        );
+        assert_eq!(
+            command(Path::new(r"C:\Program Files\Tasks.exe"), false),
             r#""C:\Program Files\Tasks.exe""#
         );
     }

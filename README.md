@@ -6,7 +6,9 @@ A desktop client for [Nextcloud Tasks](https://github.com/nextcloud/tasks). It k
 
 ## Install or update
 
-Check the version in **Settings → General**. Download the newer package for your system and its SHA-256 checksum from [Releases](https://github.com/ymg2006/nextcloud-tasks-desktop/releases). Quit the app first, including from the Windows tray. Install the update under the same user account to keep your data and preferences.
+Open **Settings → Updates** to see your installed version. Choose **Check for updates** to check the latest stable GitHub release. Select **Download update** to verify the installer against the release’s SHA-256 checksum, then **Quit and install** to open the system installer. Reopen NextTasks after installation. Checks run only when requested.
+
+For manual installation, download the newer package for your system and its SHA-256 checksum from [Releases](https://github.com/ymg2006/nextcloud-tasks-desktop/releases). Quit the app first, including from the Windows tray. Install the update under the same user account to keep your data and preferences.
 
 | System | Package |
 | --- | --- |
@@ -30,9 +32,15 @@ Open **Settings → General** and turn on **Start at login** to open NextTasks w
 
 Windows uses the installer’s startup feature. Linux uses your desktop’s XDG autostart directory. macOS uses a LaunchAgent in your user Library. Install the app in its permanent location before enabling startup. If you move a portable copy, enable startup again from its new location.
 
+## Signing out and reinstalling
+
+Choose **Sign out… → Sign out and keep tasks** to remove the credential and hide that account’s tasks. Sign in again with the same server URL and username to restore cached lists, reminders and pending edits. **Sign out and delete local sync** clears the local cache only when there is no unsynced or local-only work. It leaves tasks on the server.
+
+On Windows, **Settings → Keep settings after uninstall** is on by default. Turn it off before uninstalling to reset the default profile’s theme, tray options, navigation, instance preference and sync interval. Upgrades keep these preferences. The task database, notification settings and custom profiles are preserved in either case. Windows login entries are removed on uninstall.
+
 ## Windows system tray
 
-In **Settings → System tray**, turn on **Minimize to tray**, **Close to tray**, or both. Both options start off. Sync and reminders continue while the window is hidden.
+In **Settings → System tray**, turn on **Minimize to tray**, **Close to tray**, or both. Both options start off. **Start minimized to tray** is on by default. Launch NextTasks again or click the icon to open the window. A green check shows that the first signed-in account passed its latest authenticated connection check. A red cross means the check failed or no account is signed in. NextTasks checks once a minute while the tray is active. Sync and reminders continue while the window is hidden.
 
 Click the tray icon to restore the window. Right-click it to add a task to the selected writable list, open Settings, hide the window, or quit the app.
 

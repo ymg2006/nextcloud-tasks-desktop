@@ -6,6 +6,6 @@ license-file.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 thiserror.workspace = true
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }

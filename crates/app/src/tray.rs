@@ -30,21 +30,40 @@ use std::{
 pub enum OptionKey {
     Minimize,
     Close,
+    Startup,
+    KeepSettings,
 }
 impl OptionKey {
     fn file(self) -> &'static str {
         match self {
             Self::Minimize => "minimize-to-tray",
             Self::Close => "close-to-tray",
+            Self::KeepSettings => "reset-settings-on-uninstall",
+            Self::Startup => "show-window-on-startup",
         }
     }
     pub fn enabled(self, db: Option<&Path>) -> bool {
-        db.and_then(Path::parent)
-            .is_some_and(|dir| dir.join(self.file()).is_file())
+        db.and_then(Path::parent).is_some_and(|dir| {
+            let present = dir.join(self.file()).is_file();
+            if matches!(self, Self::Startup | Self::KeepSettings) {
+                !present
+            } else {
+                present
+            }
+        })
     }
     pub fn toggle(self, db: Option<&Path>) -> std::io::Result<()> {
         let path = db.ok_or_else(|| std::io::Error::other("Local database unavailable"))?;
-        super::set_flag(path, self.file(), !self.enabled(db))?;
+        let next = !self.enabled(db);
+        super::set_flag(
+            path,
+            self.file(),
+            if matches!(self, Self::Startup | Self::KeepSettings) {
+                !next
+            } else {
+                next
+            },
+        )?;
         load(db);
         Ok(())
     }
@@ -63,9 +82,22 @@ thread_local! {
     static DRAWING_MENU: Cell<bool> = const { Cell::new(false) };
     static CAN_CREATE: Cell<bool> = const { Cell::new(false) };
     static READY: Cell<bool> = const { Cell::new(false) };
+    static STATUS: Cell<Option<bool>> = const { Cell::new(None) };
+    static WINDOW: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static MINIMIZE: Cell<bool> = const { Cell::new(false) };
     static CLOSE: Cell<bool> = const { Cell::new(false) };
     static ACTIONS: RefCell<Option<async_channel::Sender<Action>>> = const { RefCell::new(None) };
+}
+pub fn ready() -> bool {
+    READY.get()
+}
+
+pub fn connection_status(status: Option<bool>) {
+    if STATUS.replace(status) != status && READY.get() {
+        unsafe {
+            notify(WINDOW.get(), NIM_MODIFY);
+        }
+    }
 }
 pub fn update_menu(light: bool, value: bool) {
     LIGHT.set(light);
@@ -83,6 +115,18 @@ pub fn restore(window: &gpui::Window) {
     {
         // GPUI activates minimized windows, but the tray also supports SW_HIDE.
         unsafe { show(handle.hwnd.get() as HWND) };
+    }
+}
+
+pub fn hide_on_startup(window: &gpui::Window, db: Option<&Path>) {
+    if READY.get()
+        && OptionKey::Startup.enabled(db)
+        && let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        unsafe {
+            ShowWindow(handle.hwnd.get() as HWND, SW_HIDE);
+        }
     }
 }
 
@@ -110,12 +154,14 @@ pub fn install(
         }
     }
     load(db);
+    WINDOW.set(hwnd);
     ACTIONS.replace(Some(actions));
     READY.set(true);
     true
 }
 
 unsafe fn notify(hwnd: HWND, event: NOTIFY_ICON_MESSAGE) -> bool {
+    let badge = unsafe { status_icon() };
     let mut icon = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -123,13 +169,122 @@ unsafe fn notify(hwnd: HWND, event: NOTIFY_ICON_MESSAGE) -> bool {
         uCallbackMessage: CALLBACK,
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
         // Resource 1 is the shared application icon, owned by the module.
-        hIcon: unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _) },
+        hIcon: if badge.is_null() {
+            unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _) }
+        } else {
+            badge
+        },
         ..Default::default()
     };
-    for (unit, value) in icon.szTip.iter_mut().zip(super::APP_TITLE.encode_utf16()) {
+    let tooltip = format!(
+        "{} · {}",
+        super::APP_TITLE,
+        match STATUS.get() {
+            Some(true) => "Connected",
+            Some(false) => "Disconnected",
+            None => "Checking connection…",
+        }
+    );
+    for (unit, value) in icon.szTip.iter_mut().zip(tooltip.encode_utf16()) {
         *unit = value;
     }
-    unsafe { !icon.hIcon.is_null() && Shell_NotifyIconW(event, &icon) != 0 }
+    let result = unsafe { !icon.hIcon.is_null() && Shell_NotifyIconW(event, &icon) != 0 };
+    if !badge.is_null() {
+        unsafe {
+            DestroyIcon(badge);
+        }
+    }
+    result
+}
+
+unsafe fn status_icon() -> HICON {
+    let Some(online) = STATUS.get() else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return std::ptr::null_mut();
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return std::ptr::null_mut();
+        }
+        let old = SelectObject(dc, bitmap);
+        let base = LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _);
+        DrawIconEx(
+            dc,
+            0,
+            0,
+            base,
+            size,
+            size,
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        );
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+        let radius = (size * 5 / 16).max(4);
+        let cx = size - radius - 1;
+        let cy = size - radius - 1;
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x - cx;
+                let dy = y - cy;
+                if dx * dx + dy * dy <= radius * radius {
+                    let white = if online {
+                        (dx <= -1 && (dy - dx - 3).abs() <= 1 && dx >= -radius * 2 / 3)
+                            || (dx >= -1 && (dy + dx - 1).abs() <= 1 && dx <= radius * 2 / 3)
+                    } else {
+                        (dx - dy).abs() <= 1 || (dx + dy).abs() <= 1
+                    };
+                    pixels[(y * size + x) as usize] = if white {
+                        0xffffffff
+                    } else if online {
+                        0xff228c39
+                    } else {
+                        0xffcf3030
+                    };
+                }
+            }
+        }
+        SelectObject(dc, old);
+        let mask = CreateBitmap(size, size, 1, 1, std::ptr::null());
+        let icon = if mask.is_null() {
+            std::ptr::null_mut()
+        } else {
+            let data = ICONINFO {
+                fIcon: 1,
+                hbmMask: mask,
+                hbmColor: bitmap,
+                ..Default::default()
+            };
+            let icon = CreateIconIndirect(&data);
+            DeleteObject(mask);
+            icon
+        };
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        icon
+    }
 }
 
 unsafe fn show(hwnd: HWND) {
@@ -182,6 +337,7 @@ unsafe extern "system" fn callback(
         }
         if msg == WM_NCDESTROY {
             READY.set(false);
+            WINDOW.set(std::ptr::null_mut());
             ACTIONS.take();
             notify(hwnd, NIM_DELETE);
             RemoveWindowSubclass(hwnd, Some(callback), id);
@@ -444,6 +600,42 @@ unsafe fn menu(hwnd: HWND) {
 mod tests {
     use super::*;
     #[test]
+    fn connection_badges_create_distinct_windows_icons() {
+        let mut icons = Vec::new();
+        for online in [true, false] {
+            connection_status(Some(online));
+            unsafe {
+                let icon = status_icon();
+                assert!(!icon.is_null());
+                let mut info = ICONINFO::default();
+                assert_ne!(GetIconInfo(icon, &mut info), 0);
+                let mut bitmap = BITMAP::default();
+                assert_ne!(
+                    GetObjectW(
+                        info.hbmColor,
+                        size_of::<BITMAP>() as i32,
+                        (&mut bitmap as *mut BITMAP).cast()
+                    ),
+                    0
+                );
+                let mut data = vec![0u32; (bitmap.bmWidth * bitmap.bmHeight) as usize];
+                let bytes = (data.len() * 4) as i32;
+                assert_eq!(
+                    GetBitmapBits(info.hbmColor, bytes, data.as_mut_ptr().cast()),
+                    bytes
+                );
+                assert!(data.contains(&if online { 0xff228c39 } else { 0xffcf3030 }));
+                icons.push(data);
+                DeleteObject(info.hbmColor);
+                DeleteObject(info.hbmMask);
+                DestroyIcon(icon);
+            }
+        }
+        assert_ne!(icons[0], icons[1]);
+        connection_status(None);
+    }
+
+    #[test]
     fn tray_preferences_are_independent_and_survive_reload() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("tasks.db");
@@ -460,5 +652,19 @@ mod tests {
         assert!(MINIMIZE.get() && !CLOSE.get());
         assert!(OptionKey::Minimize.toggle(None).is_err());
         assert!(MINIMIZE.get());
+        assert!(OptionKey::KeepSettings.enabled(path));
+        OptionKey::KeepSettings.toggle(path).unwrap();
+        assert!(dir.path().join("reset-settings-on-uninstall").is_file());
+        assert!(!OptionKey::KeepSettings.enabled(path));
+        OptionKey::KeepSettings.toggle(path).unwrap();
+        assert!(OptionKey::KeepSettings.enabled(path));
+        assert!(OptionKey::Startup.enabled(path));
+        OptionKey::Startup.toggle(path).unwrap();
+        assert!(!OptionKey::Startup.enabled(path));
+        load(None);
+        load(path);
+        assert!(!OptionKey::Startup.enabled(path));
+        OptionKey::Startup.toggle(path).unwrap();
+        assert!(OptionKey::Startup.enabled(path));
     }
 }

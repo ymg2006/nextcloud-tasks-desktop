@@ -3476,7 +3476,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nextcloud-tasks-desktop"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-channel",
  "chrono",
@@ -3486,6 +3486,10 @@ dependencies = [
  "gpui-base",
  "gpui_platform",
  "raw-window-handle",
+ "reqwest",
+ "semver",
+ "serde_json",
+ "sha2",
  "tasks-accounts",
  "tasks-auth",
  "tasks-caldav",

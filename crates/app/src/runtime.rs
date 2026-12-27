@@ -14,7 +14,7 @@ const MULTIPLE: &str = "allow-extra-instances";
 #[derive(Default)]
 pub(super) struct Preferences {
     multiple: bool,
-    background: bool,
+    pub(super) background: bool,
     minutes: u64,
     pub busy: bool,
     error: Option<String>,
@@ -181,11 +181,28 @@ fn configure(dir: &Path, on: bool) -> io::Result<()> {
     Err(io::Error::other("The background service did not respond."))
 }
 
-fn ensure_service(dir: &Path) -> io::Result<()> {
+pub(super) fn ensure_service(dir: &Path) -> io::Result<()> {
     if claim(dir, "service.lock")?.is_some() {
         spawn(dir, true)?;
     }
     Ok(())
+}
+
+// A held lock asks the optional worker to exit without changing its login
+// registration. A crash automatically releases the request.
+pub(super) fn pause_for_update(dir: &Path) -> io::Result<File> {
+    let lease = claim(dir, "update.lock")?
+        .ok_or_else(|| io::Error::other("Another update is starting."))?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while claim(dir, "service.lock")?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "Background sync is still finishing. Try again shortly.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(lease)
 }
 
 pub(super) fn run() {
@@ -279,7 +296,9 @@ fn background(dir: PathBuf) {
         });
         cx.spawn(async move |cx| {
             loop {
-                if !registered(&dir).unwrap_or(false) {
+                if !registered(&dir).unwrap_or(false)
+                    || matches!(claim(&dir, "update.lock"), Ok(None))
+                {
                     break;
                 }
                 {
@@ -377,9 +396,60 @@ impl Prototype {
     pub(super) fn start_scheduler(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut cycle = Cycle::default();
+            #[cfg(windows)]
+            let (health_tx, health_rx) = async_channel::unbounded::<(String, bool)>();
+            #[cfg(windows)]
+            let mut health_account: Option<String> = None;
+            #[cfg(windows)]
+            let mut health_pending = false;
+            #[cfg(windows)]
+            let mut health_checked: Option<Instant> = None;
             loop {
                 if this
                     .update(cx, |state, cx| {
+                        #[cfg(windows)]
+                        if tray::ready() {
+                            let account = state.accounts.first().cloned();
+                            let id = account.as_ref().map(|account| account.id.clone());
+                            if id.is_none() || id != health_account {
+                                health_account = id.clone();
+                                health_checked = None;
+                                tray::connection_status(if id.is_some() {
+                                    None
+                                } else {
+                                    Some(false)
+                                });
+                            }
+                            while let Ok((checked_id, connected)) = health_rx.try_recv() {
+                                health_pending = false;
+                                if id.as_deref() == Some(checked_id.as_str()) {
+                                    tray::connection_status(Some(connected));
+                                }
+                            }
+                            if !health_pending
+                                && health_checked
+                                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+                                && let Some(account) = account
+                            {
+                                health_checked = Some(Instant::now());
+                                health_pending = true;
+                                let sender = health_tx.clone();
+                                std::thread::spawn(move || {
+                                    let connected = (|| {
+                                        let server =
+                                            ServerUrl::parse(&account.server_url, false).ok()?;
+                                        let password = read_password(&account.id).ok()?;
+                                        let client =
+                                            CalDav::new(&server, &account.username, password)
+                                                .ok()?;
+                                        client.discover().ok()?;
+                                        Some(())
+                                    })()
+                                    .is_some();
+                                    let _ = sender.send_blocking((account.id, connected));
+                                });
+                            }
+                        }
                         let ready = state.removing_account.is_none()
                             && !state.discovery_in_progress
                             && state.remote_loading.is_empty()
@@ -559,6 +629,33 @@ impl Cycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_pauses_worker_until_exit_without_changing_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        register(dir, true).unwrap();
+        let service = claim(dir, "service.lock").unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !dir.join("update.lock").exists()
+                    || claim(dir, "update.lock").unwrap().is_some()
+                {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                drop(service);
+            });
+            let update = pause_for_update(dir).unwrap();
+            worker.join().unwrap();
+            assert!(registered(dir).unwrap());
+            assert!(claim(dir, "service.lock").unwrap().is_some());
+            assert!(claim(dir, "update.lock").unwrap().is_none());
+            drop(update);
+            assert!(claim(dir, "update.lock").unwrap().is_some());
+        });
+    }
+
     #[test]
     fn launch_forwards_only_to_same_profile_and_respects_opt_out() {
         let a = tempfile::tempdir().unwrap();

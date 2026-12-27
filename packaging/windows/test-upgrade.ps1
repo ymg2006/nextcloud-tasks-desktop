@@ -12,6 +12,10 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $installerKey = 'HKCU:\Software\NextcloudTasksDesktop\Installer'
 $fixture = Join-Path $root ('target/installer/upgrade-fixture-' + [guid]::NewGuid().ToString())
 $logDirectory = Join-Path $fixture 'logs'
+$profileDirectory = Join-Path $env:LOCALAPPDATA 'NextcloudTasksDesktop\NextcloudTasksDesktop\data'
+$preference = Join-Path $profileDirectory 'close-to-tray'
+$resetMarker = Join-Path $profileDirectory 'reset-settings-on-uninstall'
+$database = Join-Path $profileDirectory 'tasks.sqlite3'
 
 function Get-BackgroundEntry {
     if (Test-Path -LiteralPath $runKey) {
@@ -40,6 +44,16 @@ function Get-ProductVersion([string]$path) {
     $value = $view.Fetch().StringData(1)
     $null = $view.Close()
     return $value
+}
+function Has-Feature([string]$path, [string]$feature) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $db = $installer.OpenDatabase($path, 0)
+    $view = $db.OpenView("SELECT ``Feature`` FROM ``Feature``")
+    $null = $view.Execute()
+    $found = $false
+    while ($row = $view.Fetch()) { if ($row.StringData(1) -eq $feature) { $found = $true } }
+    $null = $view.Close()
+    return $found
 }
 function Get-RelatedProducts {
     $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -70,7 +84,7 @@ $newCode = Get-ProductCode $new
 $oldVersion = [version](Get-ProductVersion $old)
 $newVersion = [version](Get-ProductVersion $new)
 if ($oldCode -eq $newCode -or $newVersion -le $oldVersion) { throw 'The new MSI must have a different product code and a higher version.' }
-if ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -or
+if ((Test-Path -LiteralPath $profileDirectory) -or (Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -or
     (Test-Path -LiteralPath $desktopLink) -or (Get-BackgroundEntry) -or (Get-StartupEntry) -or
     (Test-Path -LiteralPath $installerKey) -or @(Get-RelatedProducts).Count -ne 0) {
     throw 'Existing installation or startup artifacts detected. Refusing upgrade test.'
@@ -78,8 +92,14 @@ if ((Test-Path -LiteralPath $directory) -or (Test-Path -LiteralPath $shortcut) -
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 
 try {
+    New-Item -ItemType Directory -Path $profileDirectory -ErrorAction Stop | Out-Null
+    New-Item -ItemType File -Path $preference | Out-Null
+    Set-Content -LiteralPath $database -Value 'preserve task data'
     # Install the old version with both optional sign-in features enabled.
-    $first = Invoke-Msi @('/i', ('"' + $old + '"'), 'ADDLOCAL=MainFeature,DesktopShortcutFeature,StartupFeature', '/qn', '/norestart')
+    $features = 'MainFeature,DesktopShortcutFeature,StartupFeature'
+    $hasBackground = Has-Feature $old 'BackgroundFeature'
+    if ($hasBackground) { $features += ',BackgroundFeature' }
+    $first = Invoke-Msi @('/i', ('"' + $old + '"'), "ADDLOCAL=$features", '/qn', '/norestart')
     if ($first -ne 0) { throw "Initial install returned $first." }
     $oldExe = Join-Path $directory 'nextcloud-tasks-desktop.exe'
     Assert-StartupTarget $oldExe
@@ -91,6 +111,9 @@ try {
     if ($upgrade -ne 0) { throw "Upgrade returned $upgrade." }
     $newExe = Join-Path $directory 'nextcloud-tasks-desktop.exe'
     Assert-StartupTarget $newExe
+    if ($hasBackground -and (Get-BackgroundEntry) -ne ('"' + $newExe + '" --background-service')) {
+        throw 'Upgrade did not retain the enabled background service.'
+    }
     $related = @(Get-RelatedProducts)
     if ($related.Count -ne 1 -or $related[0] -ne $newCode) { throw 'Upgrade left an unexpected registered product.' }
     $marker = (Get-ItemProperty -LiteralPath $installerKey -ErrorAction Stop).ProductCode
@@ -111,6 +134,10 @@ try {
         throw 'Upgraded installation artifacts remain after uninstall.'
     }
 
+    if (-not (Test-Path -LiteralPath $preference) -or (Get-Content -LiteralPath $database) -ne 'preserve task data') {
+        throw 'Default uninstall failed to preserve settings and task data.'
+    }
+
     # A clean current install leaves both optional features off by default.
     $fresh = Invoke-Msi @('/i', ('"' + $new + '"'), '/qn', '/norestart')
     if ($fresh -ne 0) { throw "Fresh install returned $fresh." }
@@ -118,7 +145,7 @@ try {
     if ((Test-Path -LiteralPath $desktopLink) -or (Get-BackgroundEntry) -or (Get-StartupEntry)) { throw 'Fresh install unexpectedly enabled startup features.' }
 
     # Exercise the feature controls used by the app's Start at login setting.
-    Add-Type @'
+    if (-not ('TasksMsiFeatureProbe' -as [type])) { Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class TasksMsiFeatureProbe {
@@ -128,6 +155,7 @@ public static class TasksMsiFeatureProbe {
     public static extern uint MsiConfigureFeatureW(string product, string feature, int state);
 }
 '@
+    }
     [void][TasksMsiFeatureProbe]::MsiSetInternalUI(2, [IntPtr]::Zero)
     $local = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'StartupFeature', 3)
     if ($local -ne 0) { throw "Could not enable StartupFeature ($local)." }
@@ -146,6 +174,13 @@ public static class TasksMsiFeatureProbe {
     if ($local -ne 0 -or -not (Test-Path -LiteralPath $desktopLink)) { throw "Could not enable DesktopShortcutFeature ($local)." }
     $absent = [TasksMsiFeatureProbe]::MsiConfigureFeatureW($newCode, 'DesktopShortcutFeature', 2)
     if ($absent -ne 0 -or (Test-Path -LiteralPath $desktopLink)) { throw "Could not disable DesktopShortcutFeature ($absent)." }
+    New-Item -ItemType File -Path $resetMarker | Out-Null
+    $exit = Invoke-Msi @('/x', $newCode, '/qn', '/norestart')
+    if ($exit -ne 0 -or (Test-Path -LiteralPath $preference) -or (Test-Path -LiteralPath $resetMarker) -or
+        (Get-Content -LiteralPath $database) -ne 'preserve task data') {
+        throw 'Opt-out uninstall must reset preferences and preserve tasks.'
+    }
+    Move-Item -LiteralPath $profileDirectory -Destination (Join-Path $fixture 'retained-profile')
     'Fresh install defaults are off; Start at login and desktop shortcut each enable and disable successfully.'
 } finally {
     foreach ($code in @(Get-RelatedProducts)) {

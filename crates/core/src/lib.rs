@@ -346,7 +346,7 @@ impl Store {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 33 {
+        if version > 34 {
             return Err(Error::NewerSchema(version));
         }
         if version == 0 {
@@ -547,6 +547,12 @@ impl Store {
             tx.pragma_update(None, "user_version", 33)?;
             tx.commit()?;
         }
+        if version < 34 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("migration_34.sql"))?;
+            tx.pragma_update(None, "user_version", 34)?;
+            tx.commit()?;
+        }
         Ok(Self { db })
     }
 
@@ -586,9 +592,35 @@ impl Store {
 
     /// Creates a local account identity. Credentials must never be passed here.
     pub fn create_account(&mut self, server_url: &str, username: &str) -> Result<String, Error> {
-        let id = Uuid::new_v4().to_string();
+        let id = self.account_id(server_url, username)?;
         self.insert_account(&id, server_url, username)?;
         Ok(id)
+    }
+
+    /// Scope vault keys to this profile so independent installations never share credentials.
+    pub fn account_id(&self, server_url: &str, username: &str) -> Result<String, Error> {
+        let namespace: [u8; 16] =
+            self.db
+                .query_row("SELECT namespace FROM account_namespace", [], |row| {
+                    row.get(0)
+                })?;
+        let key = format!(
+            "{}\0{}",
+            server_url.trim_end_matches('/'),
+            username.trim().to_ascii_lowercase()
+        );
+        Ok(Uuid::new_v5(&Uuid::from_bytes(namespace), key.as_bytes()).to_string())
+    }
+
+    pub fn set_signed_out(&mut self, id: &str, signed_out: bool) -> Result<(), Error> {
+        if self.db.execute(
+            "UPDATE accounts SET signed_out=?2 WHERE id=?1 AND signed_out<>?2",
+            params![id, signed_out],
+        )? != 1
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
     }
 
     /// The caller can allocate an identity before storing its credential in the OS vault.
@@ -615,10 +647,14 @@ impl Store {
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>, Error> {
-        let mut statement = self
-            .db
-            .prepare("SELECT id,server_url,username FROM accounts ORDER BY rowid")?;
-        let rows = statement.query_map([], |r| {
+        self.accounts_by_state(false)
+    }
+
+    pub fn accounts_by_state(&self, signed_out: bool) -> Result<Vec<Account>, Error> {
+        let mut statement = self.db.prepare(
+            "SELECT id,server_url,username FROM accounts WHERE signed_out=?1 ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([signed_out], |r| {
             Ok(Account {
                 id: r.get(0)?,
                 server_url: r.get(1)?,
@@ -2765,7 +2801,7 @@ impl Store {
         id: &str,
         revision: i64,
     ) -> Result<Option<ReminderTarget>, Error> {
-        Ok(self.db.query_row("SELECT * FROM (SELECT t.list_id,t.id,t.remote_url,t.ical_uid FROM local_reminders r JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?1 AND r.revision=?2 AND r.requested_at IS NOT NULL AND t.deleted=0 AND (t.remote_url IS NOT NULL OR t.completed=0) UNION ALL SELECT r.list_id,NULL,r.remote_url,r.ical_uid FROM remote_local_reminders r WHERE r.id=?1 AND r.revision=?2 AND r.requested_at IS NOT NULL) LIMIT 1", params![id,revision], |r| Ok(ReminderTarget { list_id:r.get(0)?, task_id:r.get(1)?, remote_url:r.get(2)?, uid:r.get(3)? })).optional()?)
+        Ok(self.db.query_row("SELECT * FROM (SELECT t.list_id,t.id,t.remote_url,t.ical_uid FROM local_reminders r JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?1 AND r.revision=?2 AND r.requested_at IS NOT NULL AND t.deleted=0 AND (t.remote_url IS NOT NULL OR t.completed=0) UNION ALL SELECT r.list_id,NULL,r.remote_url,r.ical_uid FROM remote_local_reminders r WHERE r.id=?1 AND r.revision=?2 AND r.requested_at IS NOT NULL) WHERE list_id IN (SELECT l.id FROM task_lists l JOIN accounts a ON a.id=l.account_id WHERE a.signed_out=0) LIMIT 1", params![id,revision], |r| Ok(ReminderTarget { list_id:r.get(0)?, task_id:r.get(1)?, remote_url:r.get(2)?, uid:r.get(3)? })).optional()?)
     }
 
     /// Reschedule an already requested notification only while its revision and
@@ -2806,7 +2842,7 @@ impl Store {
         if offset > i64::MAX as u64 {
             return Err(Error::InvalidPage);
         }
-        let mut statement = self.db.prepare("SELECT * FROM (SELECT t.id,t.list_id,t.title,r.fire_at,r.revision,t.remote_url,t.ical_uid,l.title,0 FROM local_reminders r JOIN tasks t ON t.id=r.task_id JOIN task_lists l ON l.id=t.list_id WHERE r.fire_at<=?1 AND r.requested_at IS NULL AND t.deleted=0 AND (t.remote_url IS NOT NULL OR t.completed=0) AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url AND d.completed_at IS NOT NULL) UNION ALL SELECT r.id,r.list_id,r.title,r.fire_at,r.revision,r.remote_url,r.ical_uid,l.title,1 FROM remote_local_reminders r JOIN task_lists l ON l.id=r.list_id WHERE r.fire_at<=?1 AND r.requested_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=r.list_id AND d.remote_url=r.remote_url) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=r.list_id AND d.remote_url=r.remote_url AND d.completed_at IS NOT NULL)) ORDER BY 4,1 LIMIT 100 OFFSET ?2")?;
+        let mut statement = self.db.prepare("SELECT * FROM (SELECT t.id,t.list_id,t.title,r.fire_at,r.revision,t.remote_url,t.ical_uid,l.title,0 FROM local_reminders r JOIN tasks t ON t.id=r.task_id JOIN task_lists l ON l.id=t.list_id WHERE l.account_id IN (SELECT id FROM accounts WHERE signed_out=0) AND r.fire_at<=?1 AND r.requested_at IS NULL AND t.deleted=0 AND (t.remote_url IS NOT NULL OR t.completed=0) AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url AND d.completed_at IS NOT NULL) UNION ALL SELECT r.id,r.list_id,r.title,r.fire_at,r.revision,r.remote_url,r.ical_uid,l.title,1 FROM remote_local_reminders r JOIN task_lists l ON l.id=r.list_id WHERE l.account_id IN (SELECT id FROM accounts WHERE signed_out=0) AND r.fire_at<=?1 AND r.requested_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=r.list_id AND d.remote_url=r.remote_url) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=r.list_id AND d.remote_url=r.remote_url AND d.completed_at IS NOT NULL)) ORDER BY 4,1 LIMIT 100 OFFSET ?2")?;
         let rows = statement.query_map(params![now, offset as i64], |r| {
             Ok(LocalReminder {
                 task_id: r.get(0)?,
@@ -2832,10 +2868,10 @@ impl Store {
         observed_etag: Option<&str>,
     ) -> Result<bool, Error> {
         if reminder.remote_only {
-            let changed = self.db.execute("UPDATE remote_local_reminders SET requested_at=?4 WHERE EXISTS(SELECT 1 FROM notification_settings WHERE id=1 AND enabled=1) AND id=?1 AND fire_at=?2 AND revision=?3 AND requested_at IS NULL AND fire_at<=?4 AND list_id=?5 AND ical_uid=?6 AND remote_url=?7 AND ?8 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=?5 AND d.remote_url=?7) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=?5 AND d.remote_url=?7 AND d.completed_at IS NOT NULL) AND EXISTS(SELECT 1 FROM remote_resource_versions v WHERE v.list_id=?5 AND v.remote_url=?7 AND v.etag=?8 AND ((EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=?5) AND v.sequence=(SELECT version_sequence FROM remote_inventory_items WHERE list_id=?5 AND remote_url=?7)) OR (NOT EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=?5) AND v.sequence=(SELECT version_sequence FROM remote_resource_heads WHERE list_id=?5 AND remote_url=?7))))", params![reminder.task_id,reminder.fire_at,reminder.revision,now,reminder.list_id,reminder.uid,reminder.remote_url,observed_etag])?;
+            let changed = self.db.execute("UPDATE remote_local_reminders SET requested_at=?4 WHERE ?5 IN (SELECT l.id FROM task_lists l JOIN accounts a ON a.id=l.account_id WHERE a.signed_out=0) AND EXISTS(SELECT 1 FROM notification_settings WHERE id=1 AND enabled=1) AND id=?1 AND fire_at=?2 AND revision=?3 AND requested_at IS NULL AND fire_at<=?4 AND list_id=?5 AND ical_uid=?6 AND remote_url=?7 AND ?8 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=?5 AND d.remote_url=?7) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=?5 AND d.remote_url=?7 AND d.completed_at IS NOT NULL) AND EXISTS(SELECT 1 FROM remote_resource_versions v WHERE v.list_id=?5 AND v.remote_url=?7 AND v.etag=?8 AND ((EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=?5) AND v.sequence=(SELECT version_sequence FROM remote_inventory_items WHERE list_id=?5 AND remote_url=?7)) OR (NOT EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=?5) AND v.sequence=(SELECT version_sequence FROM remote_resource_heads WHERE list_id=?5 AND remote_url=?7))))", params![reminder.task_id,reminder.fire_at,reminder.revision,now,reminder.list_id,reminder.uid,reminder.remote_url,observed_etag])?;
             return Ok(changed == 1);
         }
-        let changed = self.db.execute("UPDATE local_reminders SET requested_at=?4 WHERE EXISTS(SELECT 1 FROM notification_settings WHERE id=1 AND enabled=1) AND task_id=?1 AND fire_at=?2 AND revision=?3 AND requested_at IS NULL AND fire_at<=?4 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.list_id=?5 AND t.ical_uid=?6 AND t.title=?7 AND t.deleted=0 AND ((t.remote_url IS NULL AND ?8 IS NULL AND t.completed=0) OR (t.remote_url=?9 AND ?8 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url AND d.completed_at IS NOT NULL) AND EXISTS(SELECT 1 FROM remote_resource_versions v WHERE v.list_id=t.list_id AND v.remote_url=t.remote_url AND v.etag=?8 AND ((EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=t.list_id) AND v.sequence=(SELECT version_sequence FROM remote_inventory_items WHERE list_id=t.list_id AND remote_url=t.remote_url)) OR (NOT EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=t.list_id) AND v.sequence=(SELECT version_sequence FROM remote_resource_heads WHERE list_id=t.list_id AND remote_url=t.remote_url)))))))", params![reminder.task_id,reminder.fire_at,reminder.revision,now,reminder.list_id,reminder.uid,reminder.title,observed_etag,reminder.remote_url])?;
+        let changed = self.db.execute("UPDATE local_reminders SET requested_at=?4 WHERE ?5 IN (SELECT l.id FROM task_lists l JOIN accounts a ON a.id=l.account_id WHERE a.signed_out=0) AND EXISTS(SELECT 1 FROM notification_settings WHERE id=1 AND enabled=1) AND task_id=?1 AND fire_at=?2 AND revision=?3 AND requested_at IS NULL AND fire_at<=?4 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.list_id=?5 AND t.ical_uid=?6 AND t.title=?7 AND t.deleted=0 AND ((t.remote_url IS NULL AND ?8 IS NULL AND t.completed=0) OR (t.remote_url=?9 AND ?8 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM remote_deletion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url) AND NOT EXISTS(SELECT 1 FROM remote_completion_drafts d WHERE d.list_id=t.list_id AND d.remote_url=t.remote_url AND d.completed_at IS NOT NULL) AND EXISTS(SELECT 1 FROM remote_resource_versions v WHERE v.list_id=t.list_id AND v.remote_url=t.remote_url AND v.etag=?8 AND ((EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=t.list_id) AND v.sequence=(SELECT version_sequence FROM remote_inventory_items WHERE list_id=t.list_id AND remote_url=t.remote_url)) OR (NOT EXISTS(SELECT 1 FROM remote_inventory WHERE list_id=t.list_id) AND v.sequence=(SELECT version_sequence FROM remote_resource_heads WHERE list_id=t.list_id AND remote_url=t.remote_url)))))))", params![reminder.task_id,reminder.fire_at,reminder.revision,now,reminder.list_id,reminder.uid,reminder.title,observed_etag,reminder.remote_url])?;
         Ok(changed == 1)
     }
 
@@ -2865,7 +2901,7 @@ impl Store {
 
     pub fn pending_count(&self) -> Result<i64, Error> {
         Ok(self.db.query_row(
-            "SELECT count(*) + (SELECT count(*) FROM property_drafts) FROM mutation_queue WHERE state != 'acknowledged'",
+            "SELECT count(*) + (SELECT count(*) FROM property_drafts WHERE account_id IN (SELECT id FROM accounts WHERE signed_out=0)) FROM mutation_queue WHERE state != 'acknowledged' AND account_id IN (SELECT id FROM accounts WHERE signed_out=0)",
             [],
             |r| r.get(0),
         )?)

@@ -8,9 +8,11 @@ mod properties;
 mod sorting;
 use collections::Collection;
 mod filters;
+mod release_client;
 mod runtime;
 mod startup;
 mod status_settings;
+mod updates;
 use tasks_core::StatusDefinition;
 #[cfg(windows)]
 mod tray;
@@ -197,6 +199,7 @@ struct Prototype {
     statuses: Vec<StatusDefinition>,
     status_editor: status_settings::StatusEditor,
     startup: startup::Startup,
+    updates: updates::Updates,
     runtime: runtime::Preferences,
     screen: Screen,
     sidebar_hidden: bool,
@@ -1944,6 +1947,7 @@ impl Prototype {
                 statuses: StatusDefinition::defaults(),
                 status_editor: Default::default(),
                 startup: Default::default(),
+                updates: Default::default(),
                 runtime: runtime::Preferences::load(database_path.parent().unwrap()),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
@@ -2018,6 +2022,7 @@ impl Prototype {
                 statuses: StatusDefinition::defaults(),
                 status_editor: Default::default(),
                 startup: Default::default(),
+                updates: Default::default(),
                 runtime: Default::default(),
                 screen: Screen::Tasks,
                 sidebar_hidden: false,
@@ -2972,7 +2977,12 @@ impl Prototype {
                                             Ok(accounts) => {
                                                 let added = accounts.iter().find(|account| account.id == id).cloned();
                                                 state.accounts = accounts;
-                                                if let Some(account) = added { state.start_discovery(account, cx); }
+                                                if let Some(account) = added {
+                                                    if !reauthenticated {
+                                                        state.restore_account_lists(&id, cx);
+                                                    }
+                                                    state.start_discovery(account, cx);
+                                                }
                                             }
                                             Err(error) => state.error = Some(format!("Sign-in succeeded, but could not refresh accounts: {error}")),
                                         }
@@ -2990,6 +3000,32 @@ impl Prototype {
             }
         }).detach();
         cx.notify();
+    }
+
+    fn restore_account_lists(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else { return };
+        match store.lists(id) {
+            Ok(lists) => {
+                self.lists.retain(|l| l.account_id != id);
+                self.lists.extend(lists);
+                if let Ok(count) = store.pending_count() {
+                    self.pending = count;
+                }
+                if self.selected_list.is_none()
+                    && let Some(first) = self
+                        .lists
+                        .iter()
+                        .find(|l| l.id == self.preferences.default_list)
+                        .or_else(|| self.lists.first())
+                        .cloned()
+                {
+                    self.selected_list = Some(first.id.clone());
+                    self.load_page(0);
+                    self.load_remote(first, cx);
+                }
+            }
+            Err(e) => self.error = Some(format!("Could not restore offline lists: {e}")),
+        }
     }
 
     fn start_discovery(&mut self, account: Account, cx: &mut Context<Self>) {
@@ -3060,9 +3096,7 @@ impl Prototype {
                             match refreshed {
                                 Some(Ok(lists)) => {
                                     state.lists = lists;
-                                    state.login_status = Some(format!(
-                                        "Found {count} task lists. Remote tasks are not loaded yet."
-                                    ));
+                                    state.login_status = Some(format!("Found {count} task lists."));
                                     if state.selected_list.is_none()
                                         && let Some(first) = state.lists.first()
                                     {
@@ -3093,7 +3127,7 @@ impl Prototype {
         cx.notify();
     }
 
-    fn remove_account(&mut self, account: Account, cx: &mut Context<Self>) {
+    fn remove_account(&mut self, account: Account, delete_cache: bool, cx: &mut Context<Self>) {
         if self.removing_account.is_some() {
             return;
         }
@@ -3120,7 +3154,7 @@ impl Prototype {
             cx.notify();
             return;
         };
-        if let Err(error) = store.check_account_removal(&account.id) {
+        if delete_cache && let Err(error) = store.check_account_removal(&account.id) {
             self.error = Some(format!("Cannot remove account: {error}"));
             cx.notify();
             return;
@@ -3139,8 +3173,12 @@ impl Prototype {
             let result = Store::open(path)
                 .map_err(|error| error.to_string())
                 .and_then(|mut store| {
-                    tasks_accounts::remove_account(&mut store, &account)
-                        .map_err(|error| error.to_string())
+                    if delete_cache {
+                        tasks_accounts::remove_account(&mut store, &account)
+                    } else {
+                        tasks_accounts::sign_out(&mut store, &account)
+                    }
+                    .map_err(|error| error.to_string())
                 });
             let _ = sender.send_blocking(result);
         });
@@ -3162,13 +3200,19 @@ impl Prototype {
                             state.accounts.retain(|account| account.id != id);
                             state.lists.retain(|list| list.account_id != id);
                             state.removal_confirmation = None;
-                            state.login_status = Some("Account removed from this device.".into());
+                            state.search_generation = state.search_generation.wrapping_add(1);
+                            state.search_results = None;
+                            state.search_loading = false;
+                            state.reminder_clear_confirmation = None;
+                            state.login_status = Some(if delete_cache { "Signed out and deleted this account’s local sync." } else { "Signed out. Sign in with the same server and username to resume your offline tasks." }.into());
                             if removed_selection {
                                 state.filter = TaskFilter::All;
                                 state.selected_list = state.lists.first().map(|list| list.id.clone());
                                 state.selected_task = None;
                                 state.selected_remote = None;
                                 state.tasks.clear();
+                                state.local_counts.clear();
+                                state.has_next = false;
                                 if state.selected_list.is_some() { state.load_page(0); }
                             }
                             if let Some(store) = &state.store {
@@ -5038,6 +5082,11 @@ impl Render for Prototype {
                     tray::OptionKey::Minimize,
                 ),
                 ("tray-close", "Close to tray", tray::OptionKey::Close),
+                (
+                    "tray-startup",
+                    "Start minimized to tray",
+                    tray::OptionKey::Startup,
+                ),
             ] {
                 settings_page = settings_page.child(
                     setting_switch(id, label, key.enabled(self.database_path.as_deref()), light)
@@ -5056,6 +5105,23 @@ impl Render for Prototype {
                     .text_color(rgb(palette(light, MUTED)))
                     .child("Sync and reminders stay active. Right-click the icon to quit."),
             );
+        }
+        #[cfg(windows)]
+        if self.screen == Screen::Settings
+            && self
+                .database_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                == runtime::default_dir().as_deref()
+        {
+            let key = tray::OptionKey::KeepSettings;
+            settings_page = settings_page.child(
+                setting_switch("keep-settings", "Keep settings after uninstall", key.enabled(self.database_path.as_deref()), light)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.error = key.toggle(this.database_path.as_deref()).err().map(|e| format!("Could not save uninstall preference: {e}"));
+                        cx.notify();
+                    })),
+            ).child(div().text_sm().text_color(rgb(palette(light, MUTED))).child("Turn off to reset theme, tray, navigation, instance and sync interval settings on uninstall. Tasks and reminders are always kept."));
         }
         if let Some(Ok(settings)) = self.store.as_ref().map(Store::notification_settings) {
             settings_page = settings_page
@@ -5285,6 +5351,7 @@ impl Render for Prototype {
             let discovery_account = account.clone();
             let reauth_account = account.clone();
             let remove_account = account.clone();
+            let retain_account = account.clone();
             let remove_id = account.id.clone();
             sidebar = sidebar.child(
                 div()
@@ -5374,8 +5441,9 @@ impl Render for Prototype {
                 );
             }
             if self.removal_confirmation.as_deref() == Some(account.id.as_str()) {
-                connection = connection.child(div().text_sm().text_color(rgb(palette(light, MUTED))).child("Remove this account and its cached data from this device? Pending changes and local-only data prevent removal."))
-                    .child(page_button(format!("confirm-remove-{}", account.id),light,ButtonStyle::Danger).child(if self.removing_account.is_some() { "Removing…" } else { "Remove account" }).on_click(cx.listener(move |this, _, _, cx| this.remove_account(remove_account.clone(), cx))))
+                connection = connection.child(div().text_sm().text_color(rgb(palette(light, MUTED))).child("Sign out and keep offline tasks for your next sign-in. Deleting the local sync also clears this account’s cache. Unsynced work prevents deletion."))
+                    .child(page_button(format!("sign-out-{}", account.id),light,ButtonStyle::Primary).child("Sign out and keep tasks").on_click(cx.listener(move |this, _, _, cx| this.remove_account(retain_account.clone(), false, cx))))
+                    .child(page_button(format!("confirm-remove-{}", account.id),light,ButtonStyle::Danger).child(if self.removing_account.is_some() { "Removing…" } else { "Sign out and delete local sync" }).on_click(cx.listener(move |this, _, _, cx| this.remove_account(remove_account.clone(), true, cx))))
                     .child(page_button(format!("cancel-remove-{}", account.id),light,ButtonStyle::Secondary).child("Cancel").on_click(cx.listener(|this, _, _, cx| { if this.removing_account.is_none() { this.removal_confirmation = None; this.reminder_clear_confirmation = None; } cx.notify(); })));
                 if let Some((id, snapshot)) = &self.reminder_clear_confirmation {
                     if id == &account.id {
@@ -5481,7 +5549,7 @@ impl Render for Prototype {
                             )
                             .disabled(busy)
                             .when(busy, |b| b.opacity(0.55))
-                            .child("Remove account…")
+                            .child("Sign out…")
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if this.removing_account.is_none() {
@@ -8091,17 +8159,16 @@ impl Render for Prototype {
                         .disabled(self.startup.busy || self.runtime.busy)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_startup(cx))),
                     )
-                    .child(self.runtime_settings(light, cx))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette(light, MUTED)))
-                            .child(format!("NextTasks {}", env!("CARGO_PKG_VERSION"))),
-                    );
+                    .child(self.runtime_settings(light, cx));
                 if let Some(error) = &self.startup.error {
                     general = general.child(div().text_sm().child(error.clone()));
                 }
                 content = content
+                    .child(
+                        card()
+                            .child(heading("Updates"))
+                            .child(self.update_settings(light, cx)),
+                    )
                     .child(general)
                     .child(self.status_settings(light, cx))
                     .child(settings_page)
@@ -8320,6 +8387,20 @@ fn desktop(prototype: Prototype, primary: bool) {
                 {
                     let (tx, rx) = async_channel::unbounded();
                     if tray::install(window, view.read(cx).database_path.as_deref(), tx) {
+                        if primary && view.read(cx).error.is_none() {
+                            let startup_view = view.downgrade();
+                            cx.spawn(async move |cx| {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    if let Some(view) = startup_view.upgrade() {
+                                        tray::hide_on_startup(
+                                            window,
+                                            view.read(cx).database_path.as_deref(),
+                                        );
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                         let weak = view.downgrade();
                         cx.spawn(async move |cx| {
                             while let Ok(action) = rx.recv().await {
@@ -10220,6 +10301,7 @@ mod tests {
             statuses: StatusDefinition::defaults(),
             status_editor: Default::default(),
             startup: Default::default(),
+            updates: Default::default(),
             runtime: Default::default(),
             screen: Screen::Tasks,
             sidebar_hidden: false,

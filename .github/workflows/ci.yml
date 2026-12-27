@@ -61,6 +61,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./target/baseline/packaging/windows/build.ps1 -WixPath (Resolve-Path target/wix/wix.exe).Path
+      - name: Check out the 0.1.14 Windows upgrade fixture
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ymg2006/nextcloud-tasks-desktop
+          ref: 057f86e23fc02af1782a8fa82dcd59cce34a49cb
+          persist-credentials: false
+          path: target/baseline-014
+      - name: Build 0.1.14 Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./target/baseline-014/packaging/windows/build.ps1 -WixPath (Resolve-Path target/wix/wix.exe).Path
       - name: Build previous Linux or macOS package
         if: runner.os != 'Windows'
         working-directory: target/baseline
@@ -103,6 +115,9 @@ jobs:
           if ((Get-Item target/baseline/target/release/nextcloud-tasks-desktop.exe).VersionInfo.ProductVersion -ne "0.1.9") { throw "Unexpected upgrade fixture version." }
           $new = Get-Item target/installer/*.msi
           ./packaging/windows/test-upgrade.ps1 -OldMsi $old.FullName -NewMsi $new.FullName
+          $recent = Get-Item target/baseline-014/target/installer/*.msi
+          if ((Get-Item target/baseline-014/target/release/nextcloud-tasks-desktop.exe).VersionInfo.ProductVersion -ne "0.1.14") { throw "Unexpected recent upgrade fixture version." }
+          ./packaging/windows/test-upgrade.ps1 -OldMsi $recent.FullName -NewMsi $new.FullName
       - name: Upload MSI
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7.0.2

@@ -40,7 +40,9 @@ On Windows, **Settings → Keep settings after uninstall** is on by default. Tur
 
 ## Windows system tray
 
-In **Settings → System tray**, turn on **Minimize to tray**, **Close to tray**, or both. Both options start off. **Start minimized to tray** is on by default. Launch NextTasks again or click the icon to open the window. A green check shows that the first signed-in account passed its latest authenticated connection check. A red cross means the check failed or no account is signed in. NextTasks checks once a minute while the tray is active. Sync and reminders continue while the window is hidden.
+In **Settings → System tray**, turn on **Minimize to tray**, **Close to tray**, or both. Both options start off. **Start minimized to tray** is on by default. Launch NextTasks again or click the icon to open the window. Sync and reminders continue while the window is hidden.
+
+The tray icon shows a blue task list when connected and a grey one when disconnected, signed out or waiting for the first connection check. Rotating refresh arrows appear while lists and tasks sync. NextTasks checks the first signed-in account once a minute while the tray is active.
 
 Click the tray icon to restore the window. Right-click it to add a task to the selected writable list, open Settings, hide the window, or quit the app.
 

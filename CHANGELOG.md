@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.16 · Windows tray icons
+
+- The Windows tray now shows a blue task list when connected and a grey one when disconnected, signed out or waiting for the first connection check. The check mark and red cross are gone.
+- Rotating refresh arrows appear while lists and tasks sync, even when the window is hidden. The tray returns to the latest connection status when syncing finishes.
+
+To update from v0.1.15, open **Settings → Updates** and select **Check for updates**.
+
+[Installation guide](https://github.com/ymg2006/nextcloud-tasks-desktop/blob/v0.1.16/README.md#install-or-update) · [Earlier releases](https://github.com/ymg2006/nextcloud-tasks-desktop/releases/tag/v0.1.15)
+
 ## v0.1.15 · Offline tasks, app updates and Windows tray status
 
 **Sign out and keep tasks** removes the saved credential and hides the account’s local data. Sign back in with the same server URL and username to resume syncing cached tasks, pending edits and reminders. Existing accounts keep their IDs. **Sign out and delete local sync** clears the cache only when no unsynced or local-only work remains. This release cannot recover data deleted by earlier versions.

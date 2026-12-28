@@ -450,10 +450,7 @@ impl Prototype {
                                 });
                             }
                         }
-                        let ready = state.removing_account.is_none()
-                            && !state.discovery_in_progress
-                            && state.remote_loading.is_empty()
-                            && state.sync_loading.is_empty();
+                        let ready = state.removing_account.is_none() && !state.sync_in_progress();
                         if cycle.tick(
                             Instant::now(),
                             state.runtime.minutes,

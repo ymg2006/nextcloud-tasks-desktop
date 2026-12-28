@@ -2249,14 +2249,15 @@ impl Prototype {
         .detach();
     }
 
-    fn scheduler_tick(&mut self, cx: &mut Context<Self>) {
-        self.refresh_badges(cx);
-        if self.store.is_none()
-            || self.removing_account.is_some()
-            || self.discovery_in_progress
+    fn sync_in_progress(&self) -> bool {
+        self.discovery_in_progress
             || !self.remote_loading.is_empty()
             || !self.sync_loading.is_empty()
-        {
+    }
+
+    fn scheduler_tick(&mut self, cx: &mut Context<Self>) {
+        self.refresh_badges(cx);
+        if self.store.is_none() || self.removing_account.is_some() || self.sync_in_progress() {
             return;
         }
         for list in self.lists.iter().filter(|list| list.local_only) {
@@ -8387,6 +8388,12 @@ fn desktop(prototype: Prototype, primary: bool) {
                 {
                     let (tx, rx) = async_channel::unbounded();
                     if tray::install(window, view.read(cx).database_path.as_deref(), tx) {
+                        // Observe sync transitions even when the hidden window isn't painting.
+                        tray::syncing(view.read(cx).sync_in_progress());
+                        cx.observe(&view, |view, cx| {
+                            tray::syncing(view.read(cx).sync_in_progress());
+                        })
+                        .detach();
                         if primary && view.read(cx).error.is_none() {
                             let startup_view = view.downgrade();
                             cx.spawn(async move |cx| {
@@ -10279,6 +10286,23 @@ mod tests {
             view.tasks[0].deletion_observation.as_ref().unwrap().status,
             "missing"
         );
+    }
+
+    #[test]
+    fn sync_indicator_stays_active_until_all_remote_work_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = Prototype::load(Some(dir.path().into()));
+        assert!(!state.sync_in_progress());
+        state.discovery_in_progress = true;
+        assert!(state.sync_in_progress());
+        state.remote_loading.insert("inbox".into());
+        state.discovery_in_progress = false;
+        assert!(state.sync_in_progress());
+        state.sync_loading.insert("work".into());
+        state.remote_loading.clear();
+        assert!(state.sync_in_progress());
+        state.sync_loading.clear();
+        assert!(!state.sync_in_progress());
     }
 
     #[test]

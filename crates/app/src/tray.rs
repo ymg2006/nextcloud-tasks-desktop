@@ -4,7 +4,6 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Controls::{
@@ -20,6 +19,7 @@ use windows_sys::{
 
 const CALLBACK: u32 = WM_APP + 0x451;
 const ID: usize = 0x5441534b;
+const SYNC_TIMER: usize = 0x5452;
 
 use std::{
     cell::{Cell, RefCell},
@@ -83,6 +83,8 @@ thread_local! {
     static CAN_CREATE: Cell<bool> = const { Cell::new(false) };
     static READY: Cell<bool> = const { Cell::new(false) };
     static STATUS: Cell<Option<bool>> = const { Cell::new(None) };
+    static SYNCING: Cell<bool> = const { Cell::new(false) };
+    static SYNC_FRAME: Cell<u32> = const { Cell::new(0) };
     static WINDOW: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static MINIMIZE: Cell<bool> = const { Cell::new(false) };
     static CLOSE: Cell<bool> = const { Cell::new(false) };
@@ -96,6 +98,20 @@ pub fn connection_status(status: Option<bool>) {
     if STATUS.replace(status) != status && READY.get() {
         unsafe {
             notify(WINDOW.get(), NIM_MODIFY);
+        }
+    }
+}
+pub fn syncing(active: bool) {
+    if SYNCING.replace(active) != active && READY.get() {
+        unsafe {
+            let hwnd = WINDOW.get();
+            if active {
+                SYNC_FRAME.set(0);
+                SetTimer(hwnd, SYNC_TIMER, 100, None);
+            } else {
+                KillTimer(hwnd, SYNC_TIMER);
+            }
+            notify(hwnd, NIM_MODIFY);
         }
     }
 }
@@ -161,52 +177,90 @@ pub fn install(
 }
 
 unsafe fn notify(hwnd: HWND, event: NOTIFY_ICON_MESSAGE) -> bool {
-    let badge = unsafe { status_icon() };
+    let rendered = unsafe { status_icon() };
     let mut icon = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uCallbackMessage: CALLBACK,
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
-        // Resource 1 is the shared application icon, owned by the module.
-        hIcon: if badge.is_null() {
-            unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _) }
-        } else {
-            badge
-        },
+        hIcon: rendered,
         ..Default::default()
     };
     let tooltip = format!(
         "{} · {}",
         super::APP_TITLE,
-        match STATUS.get() {
-            Some(true) => "Connected",
-            Some(false) => "Disconnected",
-            None => "Checking connection…",
+        if SYNCING.get() {
+            "Syncing"
+        } else {
+            match STATUS.get() {
+                Some(true) => "Connected",
+                Some(false) => "Disconnected",
+                None => "Checking connection…",
+            }
         }
     );
     for (unit, value) in icon.szTip.iter_mut().zip(tooltip.encode_utf16()) {
         *unit = value;
     }
     let result = unsafe { !icon.hIcon.is_null() && Shell_NotifyIconW(event, &icon) != 0 };
-    if !badge.is_null() {
+    if !rendered.is_null() {
         unsafe {
-            DestroyIcon(badge);
+            DestroyIcon(rendered);
         }
     }
     result
 }
 
+// Draw in a 16-unit square, sampling each pixel four times per axis for small tray sizes.
+fn render_icon(pixels: &mut [u32], size: usize, connected: bool, frame: Option<u32>) {
+    let (sin, cos) = (frame.unwrap_or(0) as f32 * std::f32::consts::TAU / 16.0).sin_cos();
+    let scale = 16.0 / size as f32;
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let left = (index % size) as f32 * scale - 8.0;
+        let top = (index / size) as f32 * scale - 8.0;
+        let mut coverage = 0u32;
+        let mut white = 0u32;
+        for i in 0..4 {
+            for j in 0..4 {
+                let x = left + (i as f32 + 0.5) * scale / 4.0;
+                let y = top + (j as f32 + 0.5) * scale / 4.0;
+                let dx = (x.abs() - 4.5).max(0.0);
+                let dy = (y.abs() - 4.5).max(0.0);
+                if dx * dx + dy * dy > 3.25 * 3.25 {
+                    continue;
+                }
+                coverage += 1;
+                let glyph = if frame.is_some() {
+                    // Rotate the sample back, then reflect the opposite arrow through the centre.
+                    let (mut u, mut v) = (x * cos + y * sin, y * cos - x * sin);
+                    if v > 0.0 {
+                        (u, v) = (-u, -v);
+                    }
+                    let arc = (3.3..=5.1).contains(&u.hypot(v)) && v < -2.25 && u < 3.4;
+                    let head = (0.8..=5.2).contains(&u) && v >= -u && v <= -0.8;
+                    arc || head
+                } else {
+                    let row = (y - (y / 4.0).round().clamp(-1.0, 1.0) * 4.0).abs();
+                    (x + 4.0).hypot(row) <= 1.15 || (x - x.clamp(-0.2, 4.5)).hypot(row) <= 0.95
+                };
+                white += u32::from(glyph);
+            }
+        }
+        // Windows expects premultiplied BGRA, including at the transparent corners.
+        let shade = |level: u32| ((coverage - white) * level + white * 255) / 16;
+        let (r, g, b) = if connected || frame.is_some() {
+            (0, (123.0 - top * 4.0) as u32, (186.0 - top * 2.5) as u32)
+        } else {
+            (120, 120, 120)
+        };
+        *pixel = (coverage * 255 / 16) << 24 | shade(r) << 16 | shade(g) << 8 | shade(b);
+    }
+}
+
 unsafe fn status_icon() -> HICON {
-    let Some(online) = STATUS.get() else {
-        return std::ptr::null_mut();
-    };
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16);
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
-            return std::ptr::null_mut();
-        }
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = size;
@@ -216,7 +270,7 @@ unsafe fn status_icon() -> HICON {
         info.bmiHeader.biCompression = BI_RGB;
         let mut bits = std::ptr::null_mut();
         let bitmap = CreateDIBSection(
-            dc,
+            std::ptr::null_mut(),
             &info,
             DIB_RGB_COLORS,
             &mut bits,
@@ -224,49 +278,15 @@ unsafe fn status_icon() -> HICON {
             0,
         );
         if bitmap.is_null() {
-            DeleteDC(dc);
             return std::ptr::null_mut();
         }
-        let old = SelectObject(dc, bitmap);
-        let base = LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _);
-        DrawIconEx(
-            dc,
-            0,
-            0,
-            base,
-            size,
-            size,
-            0,
-            std::ptr::null_mut(),
-            DI_NORMAL,
-        );
-        GdiFlush();
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
-        let radius = (size * 5 / 16).max(4);
-        let cx = size - radius - 1;
-        let cy = size - radius - 1;
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x - cx;
-                let dy = y - cy;
-                if dx * dx + dy * dy <= radius * radius {
-                    let white = if online {
-                        (dx <= -1 && (dy - dx - 3).abs() <= 1 && dx >= -radius * 2 / 3)
-                            || (dx >= -1 && (dy + dx - 1).abs() <= 1 && dx <= radius * 2 / 3)
-                    } else {
-                        (dx - dy).abs() <= 1 || (dx + dy).abs() <= 1
-                    };
-                    pixels[(y * size + x) as usize] = if white {
-                        0xffffffff
-                    } else if online {
-                        0xff228c39
-                    } else {
-                        0xffcf3030
-                    };
-                }
-            }
-        }
-        SelectObject(dc, old);
+        render_icon(
+            pixels,
+            size as usize,
+            STATUS.get() == Some(true),
+            SYNCING.get().then(|| SYNC_FRAME.get()),
+        );
         let mask = CreateBitmap(size, size, 1, 1, std::ptr::null());
         let icon = if mask.is_null() {
             std::ptr::null_mut()
@@ -282,7 +302,6 @@ unsafe fn status_icon() -> HICON {
             icon
         };
         DeleteObject(bitmap);
-        DeleteDC(dc);
         icon
     }
 }
@@ -311,6 +330,11 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     // All handles are used on the owning UI thread. Explorer can restart while hidden.
     unsafe {
+        if msg == WM_TIMER && wp == SYNC_TIMER && SYNCING.get() {
+            SYNC_FRAME.set((SYNC_FRAME.get() + 1) % 16);
+            notify(hwnd, NIM_MODIFY);
+            return 0;
+        }
         if msg == WM_ENTERIDLE
             && wp == MSGF_MENU as usize
             && lp != 0
@@ -336,6 +360,8 @@ unsafe extern "system" fn callback(
             }
         }
         if msg == WM_NCDESTROY {
+            KillTimer(hwnd, SYNC_TIMER);
+            SYNCING.set(false);
             READY.set(false);
             WINDOW.set(std::ptr::null_mut());
             ACTIONS.take();
@@ -599,39 +625,57 @@ unsafe fn menu(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn connection_badges_create_distinct_windows_icons() {
-        let mut icons = Vec::new();
-        for online in [true, false] {
-            connection_status(Some(online));
-            unsafe {
-                let icon = status_icon();
-                assert!(!icon.is_null());
-                let mut info = ICONINFO::default();
-                assert_ne!(GetIconInfo(icon, &mut info), 0);
-                let mut bitmap = BITMAP::default();
-                assert_ne!(
-                    GetObjectW(
-                        info.hbmColor,
-                        size_of::<BITMAP>() as i32,
-                        (&mut bitmap as *mut BITMAP).cast()
-                    ),
-                    0
-                );
-                let mut data = vec![0u32; (bitmap.bmWidth * bitmap.bmHeight) as usize];
-                let bytes = (data.len() * 4) as i32;
-                assert_eq!(
-                    GetBitmapBits(info.hbmColor, bytes, data.as_mut_ptr().cast()),
-                    bytes
-                );
-                assert!(data.contains(&if online { 0xff228c39 } else { 0xffcf3030 }));
-                icons.push(data);
-                DeleteObject(info.hbmColor);
-                DeleteObject(info.hbmMask);
-                DestroyIcon(icon);
-            }
+    fn icon_pixels() -> Vec<u32> {
+        unsafe {
+            let icon = status_icon();
+            assert!(!icon.is_null());
+            let mut info = ICONINFO::default();
+            assert_ne!(GetIconInfo(icon, &mut info), 0);
+            let mut bitmap = BITMAP::default();
+            assert_ne!(
+                GetObjectW(
+                    info.hbmColor,
+                    size_of::<BITMAP>() as i32,
+                    (&mut bitmap as *mut BITMAP).cast()
+                ),
+                0
+            );
+            let mut data = vec![0u32; (bitmap.bmWidth * bitmap.bmHeight) as usize];
+            let bytes = (data.len() * 4) as i32;
+            assert_eq!(
+                GetBitmapBits(info.hbmColor, bytes, data.as_mut_ptr().cast()),
+                bytes
+            );
+            DeleteObject(info.hbmColor);
+            DeleteObject(info.hbmMask);
+            DestroyIcon(icon);
+            data
         }
-        assert_ne!(icons[0], icons[1]);
+    }
+
+    #[test]
+    fn tray_icons_follow_connection_and_sync_activity() {
+        connection_status(Some(true));
+        let online = icon_pixels();
+        assert!(online.iter().any(|p| p & 255 != (p >> 16) & 255));
+        connection_status(Some(false));
+        let offline = icon_pixels();
+        assert!(
+            offline
+                .iter()
+                .all(|p| p & 255 == (p >> 8) & 255 && p & 255 == (p >> 16) & 255)
+        );
+        assert!(offline.contains(&0xffffffff));
+        connection_status(None);
+        assert_eq!(offline, icon_pixels());
+        syncing(true);
+        let first = icon_pixels();
+        assert_ne!(first, online);
+        SYNC_FRAME.set(1);
+        assert_ne!(first, icon_pixels());
+        connection_status(Some(true));
+        syncing(false);
+        assert_eq!(online, icon_pixels());
         connection_status(None);
     }
 
